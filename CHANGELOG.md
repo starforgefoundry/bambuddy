@@ -2,6 +2,21 @@
 
 All notable changes to Bambuddy will be documented in this file.
 
+## [1.3.2.1] - 2026-12-07
+
+Fork release built on upstream 1.3.2 — the trailing number is this fork's
+revision of that upstream version. Replaces 1.3.1.1 and 1.3.1.2.
+
+### Added
+- **Sign in from the OrcaSlicer plugin** — the plugin opens `/connect` in your browser. Sign in, type the code shown in OrcaSlicer and approve; the plugin gets its own API key, which can read printer status, upload to the library and queue prints. Approving needs the API Keys create permission, and only the first approval of a request counts. Revoke the key in Settings > API Keys. The plugin calls `/api/v1/connect/device`.
+
+### Changed
+- **Printer card sizes are now XS / S / M / L / XL** — the old S (compact) is now XS. The new S is M's width without status badges, temperatures, fans or the controls row. A saved size carries over. Cam Wall tile sizes stay S / M / L / XL.
+- **Pause / Resume and Stop moved to the card footer** — while a print is running or paused they replace the Print button.
+
+### Fixed
+- **An OrcaSlicer sign-in approved before the user's current session is refused** — if the approving user is renamed, deleted, or changes their password before the plugin collects its key, the plugin gets no key and has to start again.
+
 ## [1.3.2] - 2026-11-20
 
 ### Added
