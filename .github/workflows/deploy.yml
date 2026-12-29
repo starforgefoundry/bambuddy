@@ -19,7 +19,7 @@ permissions:
 
 env:
   INFRA_REPO: starforgefoundry/infra
-  HELM_RELEASE: kubernetes/apps/shop/printing/bambuddy/app/helmrelease.yaml
+  HELM_RELEASE: kubernetes/apps/vps/printing/bambuddy/app/helmrelease.yaml
   IMAGE: ghcr.io/starforgefoundry/bambuddy
   VERSION: ${{ inputs.version }}
 

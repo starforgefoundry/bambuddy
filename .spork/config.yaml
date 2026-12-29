@@ -1,4 +1,13 @@
 upstream: maziggy/bambuddy
 follow: releases
+verify: |
+  set -e
+  clone=$(mktemp -d)
+  git clone --quiet . "$clone"
+  cd "$clone"
+  docker build --tag bambuddy:frontend --target frontend-builder .
+  docker run --rm bambuddy:frontend sh -c "npm run typecheck && npm run check:i18n"
+  docker build --tag bambuddy:spork .
+  docker run --rm bambuddy:spork python -c "import backend.app.main"
 release:
   workflow: release.yml
