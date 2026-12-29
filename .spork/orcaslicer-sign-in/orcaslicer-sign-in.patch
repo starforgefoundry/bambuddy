@@ -1,9 +1,9 @@
 diff --git a/backend/app/api/routes/orcaslicer_connect.py b/backend/app/api/routes/orcaslicer_connect.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..b0bd2b4d48575b62028988b7c229debe70591ac3
+index 0000000000000000000000000000000000000000..e97264805e3251306c9be3c759518f9da27b7bbf
 --- /dev/null
 +++ b/backend/app/api/routes/orcaslicer_connect.py
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,272 @@
 +"""Connect the Bambuddy plugin in OrcaSlicer with a device-code sign-in.
 +
 +The plugin calls ``POST /device`` and opens the returned verification page in
@@ -48,7 +48,7 @@ index 0000000000000000000000000000000000000000..b0bd2b4d48575b62028988b7c229debe
 +router = APIRouter(prefix="/connect", tags=["connected-apps"])
 +
 +API_KEY_NAME_PREFIX = "OrcaSlicer - "
-+API_KEY_NAME_MAX_LENGTH = APIKey.__table__.c.name.type.length
++API_KEY_NAME_MAX_LENGTH = 100
 +
 +DEVICE_CODE_TTL = timedelta(minutes=10)
 +POLL_INTERVAL_SECONDS = 2
@@ -165,7 +165,7 @@ index 0000000000000000000000000000000000000000..b0bd2b4d48575b62028988b7c229debe
 +):
 +    """What the consent screen shows."""
 +    pending = await _live_request_or_404(db, user_code)
-+    return OrcaSlicerDeviceInfo(user_code=pending.nonce, device_name=pending.challenge_id)
++    return OrcaSlicerDeviceInfo(user_code=_normalize_user_code(user_code), device_name=pending.challenge_id or "")
 +
 +
 +@router.post("/device/{user_code}/approve")
@@ -186,9 +186,11 @@ index 0000000000000000000000000000000000000000..b0bd2b4d48575b62028988b7c229debe
 +        .where(*_live_request_filter(user_code), AuthEphemeralToken.username.is_(None))
 +        # The request is named after the user from this moment, so its session check counts from here.
 +        .values(username=user.username, created_at=datetime.now(timezone.utc))
++        .returning(AuthEphemeralToken.id)
 +    )
++    approved = claimed.one_or_none()
 +    await db.commit()
-+    if claimed.rowcount == 0:
++    if approved is None:
 +        raise HTTPException(409, "Sign-in request already approved")
 +    return {"message": "Sign-in approved"}
 +
@@ -244,7 +246,7 @@ index 0000000000000000000000000000000000000000..b0bd2b4d48575b62028988b7c229debe
 +    if await token_outlived_its_session(db, username, approved_at):
 +        raise HTTPException(404, EXPIRED_OR_DENIED)
 +
-+    user = await get_user_by_username(db, username)
++    user = await get_user_by_username(db, username) if username else None
 +    if user is None or not user.is_active:
 +        raise HTTPException(404, EXPIRED_OR_DENIED)
 +

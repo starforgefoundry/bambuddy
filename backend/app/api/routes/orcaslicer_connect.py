@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/connect", tags=["connected-apps"])
 
 API_KEY_NAME_PREFIX = "OrcaSlicer - "
-API_KEY_NAME_MAX_LENGTH = APIKey.__table__.c.name.type.length
+API_KEY_NAME_MAX_LENGTH = 100
 
 DEVICE_CODE_TTL = timedelta(minutes=10)
 POLL_INTERVAL_SECONDS = 2
@@ -159,7 +159,7 @@ async def get_device_sign_in(
 ):
     """What the consent screen shows."""
     pending = await _live_request_or_404(db, user_code)
-    return OrcaSlicerDeviceInfo(user_code=pending.nonce, device_name=pending.challenge_id)
+    return OrcaSlicerDeviceInfo(user_code=_normalize_user_code(user_code), device_name=pending.challenge_id or "")
 
 
 @router.post("/device/{user_code}/approve")
@@ -180,9 +180,11 @@ async def approve_device_sign_in(
         .where(*_live_request_filter(user_code), AuthEphemeralToken.username.is_(None))
         # The request is named after the user from this moment, so its session check counts from here.
         .values(username=user.username, created_at=datetime.now(timezone.utc))
+        .returning(AuthEphemeralToken.id)
     )
+    approved = claimed.one_or_none()
     await db.commit()
-    if claimed.rowcount == 0:
+    if approved is None:
         raise HTTPException(409, "Sign-in request already approved")
     return {"message": "Sign-in approved"}
 
@@ -238,7 +240,7 @@ async def poll_device_sign_in(
     if await token_outlived_its_session(db, username, approved_at):
         raise HTTPException(404, EXPIRED_OR_DENIED)
 
-    user = await get_user_by_username(db, username)
+    user = await get_user_by_username(db, username) if username else None
     if user is None or not user.is_active:
         raise HTTPException(404, EXPIRED_OR_DENIED)
 
