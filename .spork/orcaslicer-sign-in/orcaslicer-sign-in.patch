@@ -275,10 +275,10 @@ index 0000000000000000000000000000000000000000..b0bd2b4d48575b62028988b7c229debe
 +    logger.info("OrcaSlicer API key %s created for user %s", api_key.id, user.id)
 +    return OrcaSlicerDeviceTokenResponse(status="approved", key=full_key, username=user.username)
 diff --git a/backend/app/main.py b/backend/app/main.py
-index 737891a21e1e6c488aca3f0abf8ee03165a32b08..4ec7b2ff6fd6dd5c22601ca1c0643ba4592675fe 100644
+index fa9998242121685529051638c8a0cc488db00c9c..c0f9f7431131cd2ecdedea1d85cd83954b655e78 100644
 --- a/backend/app/main.py
 +++ b/backend/app/main.py
-@@ -68,6 +68,7 @@ from backend.app.api.routes import (
+@@ -69,6 +69,7 @@ from backend.app.api.routes import (
      obico,
      octoeverywhere,
      orca_cloud,
@@ -286,7 +286,7 @@ index 737891a21e1e6c488aca3f0abf8ee03165a32b08..4ec7b2ff6fd6dd5c22601ca1c0643ba4
      overlay_branding,
      pending_uploads,
      pipeline_runs,
-@@ -12912,6 +12913,10 @@ PUBLIC_API_ROUTES = {
+@@ -14153,6 +14154,10 @@ PUBLIC_API_ROUTES = {
      # Connected apps: the app's server swaps a code for the user's identity,
      # authenticated by its client secret rather than a login token.
      "/api/v1/connect/token",
@@ -297,7 +297,7 @@ index 737891a21e1e6c488aca3f0abf8ee03165a32b08..4ec7b2ff6fd6dd5c22601ca1c0643ba4
      # Version check for updates (no sensitive data)
      "/api/v1/updates/version",
      # Metrics endpoint handles its own prometheus_token authentication
-@@ -13438,6 +13443,7 @@ app.include_router(makerworld.router, prefix=app_settings.api_prefix)
+@@ -14682,6 +14687,7 @@ app.include_router(makerworld.router, prefix=app_settings.api_prefix)
  app.include_router(manyfold.router, prefix=app_settings.api_prefix)
  app.include_router(api_keys.router, prefix=app_settings.api_prefix)
  app.include_router(connected_apps.router, prefix=app_settings.api_prefix)
@@ -670,10 +670,10 @@ index 4ed70f98fb23a35e4f17930707aae3ac9e302b0b..cf855cb0e517c4925f85e1021f6ae1e6
          ("POST", "/api/v1/auth/2fa/email/send"),
          ("POST", "/api/v1/auth/2fa/verify"),
 diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
-index 1de50d32b163edfcd044c9dd75c4bfa6be71e435..5243702a3a77ff4357e50679134d486a5107507c 100644
+index 3c204b2f3607393b081894a680f22d64c2414b07..d9b60b8401da7636adfe5954e3e2f8754d171dd3 100644
 --- a/frontend/src/App.tsx
 +++ b/frontend/src/App.tsx
-@@ -40,6 +40,7 @@ const ModelSourcesPage = lazyPage(() => import('./pages/ModelSourcesPage'), 'Mod
+@@ -42,6 +42,7 @@ const ModelSourcesPage = lazyPage(() => import('./pages/ModelSourcesPage'), 'Mod
  const SystemInfoPage = lazyPage(() => import('./pages/SystemInfoPage'), 'SystemInfoPage');
  const LoginPage = lazyPage(() => import('./pages/LoginPage'), 'LoginPage');
  const ConnectAuthorizePage = lazyPage(() => import('./pages/ConnectAuthorizePage'), 'ConnectAuthorizePage');
@@ -681,7 +681,7 @@ index 1de50d32b163edfcd044c9dd75c4bfa6be71e435..5243702a3a77ff4357e50679134d486a
  const SetupPage = lazyPage(() => import('./pages/SetupPage'), 'SetupPage');
  const NotificationsPage = lazyPage(() => import('./pages/NotificationsPage'), 'NotificationsPage');
  const GCodeViewerPage = lazyPage(() => import('./pages/GCodeViewerPage'), 'GCodeViewerPage');
-@@ -207,6 +208,9 @@ function App() {
+@@ -218,6 +219,9 @@ function App() {
                      so it also fits inside the sidebar iframe of the app asking. */}
                  <Route path="/connect/authorize" element={<ProtectedRoute><ConnectAuthorizePage /></ProtectedRoute>} />
  
@@ -810,10 +810,10 @@ index 0000000000000000000000000000000000000000..862094376ed81c2707c9ce73908a40b0
 +  });
 +});
 diff --git a/frontend/src/api/client.ts b/frontend/src/api/client.ts
-index f8e19a1831a6d948de2a26a28a50fb1901fcd6dc..db7775c3ab7786024f5087c0ba235815b287b680 100644
+index d9bbcbc2c2372699f752316933e14ea960b82128..8c4e3c9e0d03486c84914330c823f082980f0c38 100644
 --- a/frontend/src/api/client.ts
 +++ b/frontend/src/api/client.ts
-@@ -374,6 +374,11 @@ export interface ConnectAuthorizeInfo {
+@@ -387,6 +387,11 @@ export interface ConnectAuthorizeInfo {
    already_granted: boolean;
  }
  
@@ -825,7 +825,7 @@ index f8e19a1831a6d948de2a26a28a50fb1901fcd6dc..db7775c3ab7786024f5087c0ba235815
  // One row of the token-authenticated Cam Wall feed (#2531). Deliberately
  // smaller than PrinterStatus: no serial, no IP, no print filename — a kiosk URL
  // is not a secret, so the payload behind it must not be either.
-@@ -7840,6 +7845,16 @@ export const api = {
+@@ -8628,6 +8633,16 @@ export const api = {
        method: 'POST',
        body: JSON.stringify(payload),
      }),
@@ -843,10 +843,10 @@ index f8e19a1831a6d948de2a26a28a50fb1901fcd6dc..db7775c3ab7786024f5087c0ba235815
    // Long-lived camera tokens (#1108, #2531)
    createLongLivedCameraToken: (payload: {
 diff --git a/frontend/src/i18n/locales/de.ts b/frontend/src/i18n/locales/de.ts
-index 1ad6daf43de6d23f48b9eadccfe9ff90ae301325..3d5e81b30bd65cdc0e9646c4c079809ee4246f00 100644
+index 0fba9db12cc2fc27143a110a1a0caa741a5fb73f..80a40697baeec3b8fa39fab64d9cf082799b44d6 100644
 --- a/frontend/src/i18n/locales/de.ts
 +++ b/frontend/src/i18n/locales/de.ts
-@@ -8524,6 +8524,22 @@ export default {
+@@ -9951,6 +9951,22 @@ export default {
        allow: 'Erlauben',
        deny: 'Abbrechen',
      },
@@ -870,10 +870,10 @@ index 1ad6daf43de6d23f48b9eadccfe9ff90ae301325..3d5e81b30bd65cdc0e9646c4c079809e
    cameraTokens: {
      scope: {
 diff --git a/frontend/src/i18n/locales/en.ts b/frontend/src/i18n/locales/en.ts
-index 6416e515cc54b218de43a3e89058114503479db0..a8aba68db2a5a8771006a130df204022fb78291c 100644
+index e42664c0eaac4f45dfa51ded2a7083121642dfba..151cdfe5e828bdf560aaa50780ecbdd43e045c55 100644
 --- a/frontend/src/i18n/locales/en.ts
 +++ b/frontend/src/i18n/locales/en.ts
-@@ -8577,6 +8577,22 @@ export default {
+@@ -10005,6 +10005,22 @@ export default {
        allow: 'Allow',
        deny: 'Cancel',
      },
@@ -897,10 +897,10 @@ index 6416e515cc54b218de43a3e89058114503479db0..a8aba68db2a5a8771006a130df204022
    cameraTokens: {
      scope: {
 diff --git a/frontend/src/i18n/locales/es.ts b/frontend/src/i18n/locales/es.ts
-index 354a9bbeaac2e6af29a73ca275fa327f582e4744..1a023c97914dd6c308de0c5b8d9b321c5b3d1a05 100644
+index bd184133e887cee4d3853295699ad1e168d62e31..d621f3832d3b17add2317e0b28742135d1c16e14 100644
 --- a/frontend/src/i18n/locales/es.ts
 +++ b/frontend/src/i18n/locales/es.ts
-@@ -8532,6 +8532,22 @@ export default {
+@@ -9959,6 +9959,22 @@ export default {
        allow: 'Permitir',
        deny: 'Cancelar',
      },
@@ -924,10 +924,10 @@ index 354a9bbeaac2e6af29a73ca275fa327f582e4744..1a023c97914dd6c308de0c5b8d9b321c
    cameraTokens: {
      scope: {
 diff --git a/frontend/src/i18n/locales/fr.ts b/frontend/src/i18n/locales/fr.ts
-index 46094c1137693f7aee8ab487d0b32015cfd66e4d..f0df75079790d4326330c951780749efa68aaba8 100644
+index c374cc9222795b0ac3ec742d3a24315ae60dd71c..d133bab01784fdb1928af9575f8f58b5475f7c25 100644
 --- a/frontend/src/i18n/locales/fr.ts
 +++ b/frontend/src/i18n/locales/fr.ts
-@@ -8510,6 +8510,22 @@ export default {
+@@ -9937,6 +9937,22 @@ export default {
        allow: 'Autoriser',
        deny: 'Annuler',
      },
@@ -951,10 +951,10 @@ index 46094c1137693f7aee8ab487d0b32015cfd66e4d..f0df75079790d4326330c951780749ef
    cameraTokens: {
      scope: {
 diff --git a/frontend/src/i18n/locales/it.ts b/frontend/src/i18n/locales/it.ts
-index 9718139663a0370fbb781a5e9b87e80839acf21a..a9175bf4d341bd988fd316882ed531fe1fe94a4c 100644
+index 21487c86e19a975536e1136cae03ecd045566353..af8e31da65928260a7df4a7104747e888618ac66 100644
 --- a/frontend/src/i18n/locales/it.ts
 +++ b/frontend/src/i18n/locales/it.ts
-@@ -8509,6 +8509,22 @@ export default {
+@@ -9936,6 +9936,22 @@ export default {
        allow: 'Consenti',
        deny: 'Annulla',
      },
@@ -978,10 +978,10 @@ index 9718139663a0370fbb781a5e9b87e80839acf21a..a9175bf4d341bd988fd316882ed531fe
    cameraTokens: {
      scope: {
 diff --git a/frontend/src/i18n/locales/ja.ts b/frontend/src/i18n/locales/ja.ts
-index ec772413d6c2a600a9afc7c813372408fbe5d757..de4be7b42fb9ba964735683efaa47e4f6cf3da13 100644
+index 49b837d647b9c1c425aa32be0064a49d62dd0005..c5d496fe9b08b226737ce7fd6e19e68601f4aaaf 100644
 --- a/frontend/src/i18n/locales/ja.ts
 +++ b/frontend/src/i18n/locales/ja.ts
-@@ -8523,6 +8523,22 @@ export default {
+@@ -9950,6 +9950,22 @@ export default {
        allow: '許可',
        deny: 'キャンセル',
      },
@@ -1005,10 +1005,10 @@ index ec772413d6c2a600a9afc7c813372408fbe5d757..de4be7b42fb9ba964735683efaa47e4f
    cameraTokens: {
      scope: {
 diff --git a/frontend/src/i18n/locales/ko.ts b/frontend/src/i18n/locales/ko.ts
-index 3d8be640ba8b012a814bfcd264a0bd1f6b2fa721..4ecf1e7c508bfb5309aa8039af3d5116241ff031 100644
+index b8cf44c13acb168b59325465dcaec536512d6808..2814cb6e96836bcde50dd808a45d307c5d064756 100644
 --- a/frontend/src/i18n/locales/ko.ts
 +++ b/frontend/src/i18n/locales/ko.ts
-@@ -7966,6 +7966,22 @@ export default {
+@@ -9385,6 +9385,22 @@ export default {
        allow: '허용',
        deny: '취소',
      },
@@ -1032,10 +1032,10 @@ index 3d8be640ba8b012a814bfcd264a0bd1f6b2fa721..4ecf1e7c508bfb5309aa8039af3d5116
    cameraTokens: {
      scope: {
 diff --git a/frontend/src/i18n/locales/nl.ts b/frontend/src/i18n/locales/nl.ts
-index 3c3c3ed76a3caf383933c11ff7e036989b037142..fce3eda6fc4079a6ba35bcc2e50ddba6ebbf4edd 100644
+index cd1183483d06c6c6c291997a8210b8489a4c8717..38ef157616a71cd683e5925addaf376beb4c4f6e 100644
 --- a/frontend/src/i18n/locales/nl.ts
 +++ b/frontend/src/i18n/locales/nl.ts
-@@ -8575,6 +8575,22 @@ export default {
+@@ -10002,6 +10002,22 @@ export default {
        allow: 'Toestaan',
        deny: 'Annuleren',
      },
@@ -1059,10 +1059,10 @@ index 3c3c3ed76a3caf383933c11ff7e036989b037142..fce3eda6fc4079a6ba35bcc2e50ddba6
    cameraTokens: {
      scope: {
 diff --git a/frontend/src/i18n/locales/pl.ts b/frontend/src/i18n/locales/pl.ts
-index cc8f76935efc01f14d918e1e4930dc8755adefe4..a2159b781fa2b50747fc3d2ec17ba2524cf9bb34 100644
+index 11c2e606b46fd1ea345099bacfe67e606477ea56..aef7184928c89d0df01da163666af4c8df82aead 100644
 --- a/frontend/src/i18n/locales/pl.ts
 +++ b/frontend/src/i18n/locales/pl.ts
-@@ -8577,6 +8577,22 @@ export default {
+@@ -10004,6 +10004,22 @@ export default {
        allow: 'Zezwól',
        deny: 'Anuluj',
      },
@@ -1086,10 +1086,10 @@ index cc8f76935efc01f14d918e1e4930dc8755adefe4..a2159b781fa2b50747fc3d2ec17ba252
    cameraTokens: {
      scope: {
 diff --git a/frontend/src/i18n/locales/pt-BR.ts b/frontend/src/i18n/locales/pt-BR.ts
-index 17552070b315c8ab1176dedf91a9efed01373380..4511c1c6544adb79d7de13694ba042d98789e5dd 100644
+index 25360b25f676af39091eada440eceed3bc515267..6e49e3b9ba292ef776c6650a889e5e91cd05c5da 100644
 --- a/frontend/src/i18n/locales/pt-BR.ts
 +++ b/frontend/src/i18n/locales/pt-BR.ts
-@@ -8509,6 +8509,22 @@ export default {
+@@ -9936,6 +9936,22 @@ export default {
        allow: 'Permitir',
        deny: 'Cancelar',
      },
@@ -1113,10 +1113,10 @@ index 17552070b315c8ab1176dedf91a9efed01373380..4511c1c6544adb79d7de13694ba042d9
    cameraTokens: {
      scope: {
 diff --git a/frontend/src/i18n/locales/ru.ts b/frontend/src/i18n/locales/ru.ts
-index eb2689d525bca8677506c6f32b8f318a62f646e7..3c1bcdbc5ed834ef1b8293a9b0c27e0948ceb47c 100644
+index c26a8be9e8b2b7446b778edd063678e2e91be876..4cd0cba2f053810c4d4f451ac4777b8b44448a4f 100644
 --- a/frontend/src/i18n/locales/ru.ts
 +++ b/frontend/src/i18n/locales/ru.ts
-@@ -8150,6 +8150,22 @@ export default {
+@@ -9577,6 +9577,22 @@ export default {
        allow: 'Разрешить',
        deny: 'Отмена',
      },
@@ -1140,10 +1140,10 @@ index eb2689d525bca8677506c6f32b8f318a62f646e7..3c1bcdbc5ed834ef1b8293a9b0c27e09
    cameraTokens: {
      scope: {
 diff --git a/frontend/src/i18n/locales/sv.ts b/frontend/src/i18n/locales/sv.ts
-index 457f037de672379c26b31fcf51c6c6e63f14be7e..344a6a347820680c3cb747a3b8b2d80aef3739df 100644
+index da986da27dbb8c955b7c1abd05d151b8ff33d1a8..2aabb0cb07010619e97bd8fb36476ef4ac118258 100644
 --- a/frontend/src/i18n/locales/sv.ts
 +++ b/frontend/src/i18n/locales/sv.ts
-@@ -8606,6 +8606,22 @@ errors: {
+@@ -10033,6 +10033,22 @@ errors: {
        allow: 'Tillåt',
        deny: 'Avbryt',
      },
@@ -1167,10 +1167,10 @@ index 457f037de672379c26b31fcf51c6c6e63f14be7e..344a6a347820680c3cb747a3b8b2d80a
    cameraTokens: {
      scope: {
 diff --git a/frontend/src/i18n/locales/tr.ts b/frontend/src/i18n/locales/tr.ts
-index 65a6a1cdfe3ad198ddd2c6c41f6e3030343e6522..9a0bdeb42eb1c5f3ee6c0f21d8415893749513fa 100644
+index a5068632bf07ea030fc57f685def235fb8ae9e2f..795076c8e5d72ba3d2146203cf168393c7d988a9 100644
 --- a/frontend/src/i18n/locales/tr.ts
 +++ b/frontend/src/i18n/locales/tr.ts
-@@ -8463,6 +8463,22 @@ export default {
+@@ -9890,6 +9890,22 @@ export default {
        allow: 'İzin ver',
        deny: 'İptal',
      },
@@ -1194,10 +1194,10 @@ index 65a6a1cdfe3ad198ddd2c6c41f6e3030343e6522..9a0bdeb42eb1c5f3ee6c0f21d8415893
    cameraTokens: {
      scope: {
 diff --git a/frontend/src/i18n/locales/uk.ts b/frontend/src/i18n/locales/uk.ts
-index ae6abadf7393358f2ab9e703da964e933b94e747..55603ab7fcb04a543ae5764c932189d929ced9b2 100644
+index 986cac4cba8d2777c78266d3c9f91796dd25320c..1dc0f94266c40873046a02d7b6c596cf6c52f8c1 100644
 --- a/frontend/src/i18n/locales/uk.ts
 +++ b/frontend/src/i18n/locales/uk.ts
-@@ -8565,6 +8565,22 @@ export default {
+@@ -9992,6 +9992,22 @@ export default {
        allow: 'Дозволити',
        deny: 'Скасувати',
      },
@@ -1221,10 +1221,10 @@ index ae6abadf7393358f2ab9e703da964e933b94e747..55603ab7fcb04a543ae5764c932189d9
    cameraTokens: {
      scope: {
 diff --git a/frontend/src/i18n/locales/zh-CN.ts b/frontend/src/i18n/locales/zh-CN.ts
-index ca1e000635b3c2f8ea425147c6e1e63d5a3f6056..eebcd70c876000496203d4c3e82ba6cb91487951 100644
+index 6174227b3b075387f5afd156edef12e48d287cfc..0214606f83b9ad0e9af9d6184079f4222359e8ac 100644
 --- a/frontend/src/i18n/locales/zh-CN.ts
 +++ b/frontend/src/i18n/locales/zh-CN.ts
-@@ -8507,6 +8507,22 @@ export default {
+@@ -9934,6 +9934,22 @@ export default {
        allow: '允许',
        deny: '取消',
      },
@@ -1248,10 +1248,10 @@ index ca1e000635b3c2f8ea425147c6e1e63d5a3f6056..eebcd70c876000496203d4c3e82ba6cb
    cameraTokens: {
      scope: {
 diff --git a/frontend/src/i18n/locales/zh-TW.ts b/frontend/src/i18n/locales/zh-TW.ts
-index 664406286e6696136ab53c2d8f06c847a32a8b52..a27cb70d8002650d175cbed90843f91c53130ac0 100644
+index be7e99baad057f0f8fc6ce91e69079028e0ef2d1..0f4772fac8130d000350be77f69872be2c0f05c4 100644
 --- a/frontend/src/i18n/locales/zh-TW.ts
 +++ b/frontend/src/i18n/locales/zh-TW.ts
-@@ -8507,6 +8507,22 @@ export default {
+@@ -9934,6 +9934,22 @@ export default {
        allow: '允許',
        deny: '取消',
      },
