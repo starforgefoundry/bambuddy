@@ -70,7 +70,7 @@ describe('PrintersPage at phone width (#3663)', () => {
     expect(classesOf(bar)).not.toContain('w-full');
   });
 
-  it('sizes Pause and Stop to their label and lines them up with the icons', async () => {
+  it('sizes Pause and Stop to their label and lets the footer wrap', async () => {
     setup();
     const pause = await screen.findByRole('button', { name: 'Pause' });
     const stop = await screen.findByRole('button', { name: 'Stop' });
@@ -79,11 +79,6 @@ describe('PrintersPage at phone width (#3663)', () => {
       expect(classesOf(button)).toContain('whitespace-nowrap');
       expect(classesOf(button)).not.toContain('w-20');
     }
-    const group = pause.parentElement;
-    // No ml-auto: wrapped onto their own line they start on the left.
-    expect(classesOf(group)).not.toContain('ml-auto');
-    const row = group?.parentElement ?? null;
-    expect(classesOf(row)).toEqual(expect.arrayContaining(['flex-wrap', 'items-center', 'justify-between']));
-    expect(classesOf(row)).not.toContain('items-start');
+    expect(classesOf(pause.parentElement)).toContain('flex-wrap');
   });
 });

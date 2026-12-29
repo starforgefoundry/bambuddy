@@ -11,6 +11,19 @@ index 9f3899b866725eaf5148fab494e458de45a839a0..fb2fd1fe21297c0ef2fd1db61a5b7995
  
        // The button appears once the status has loaded; the label text is not
        // there before it either, so wait for the button itself (#3893).
+diff --git a/frontend/src/__tests__/pages/PrintersPageCardHash3615.test.tsx b/frontend/src/__tests__/pages/PrintersPageCardHash3615.test.tsx
+index e749a1b9e4fd577e1b6e8a6dc080fcd6b4553509..094fdb93f3a105a5bcffcc597aa42e533a5caa24 100644
+--- a/frontend/src/__tests__/pages/PrintersPageCardHash3615.test.tsx
++++ b/frontend/src/__tests__/pages/PrintersPageCardHash3615.test.tsx
+@@ -110,7 +110,7 @@ describe('PrintersPage card hash (#3615)', () => {
+     window.history.pushState(null, '', '/#printer-card-2');
+     mockApi([workshopPrinter, officePrinter]);
+     render(<PrintersPage />);
+-    await waitFor(() => expect(localStorage.getItem('printerCardSize')).toBe('2'));
++    await waitFor(() => expect(localStorage.getItem('printerCardSizeV2')).toBe('3'));
+     await waitFor(() => expect(window.scrollTo).toHaveBeenCalled());
+   });
+ 
 diff --git a/frontend/src/__tests__/pages/PrintersPageCardSizes.test.tsx b/frontend/src/__tests__/pages/PrintersPageCardSizes.test.tsx
 new file mode 100644
 index 0000000000000000000000000000000000000000..5adade015a6d11dcc492a6895cb56c107d8e242d
@@ -143,6 +156,32 @@ index 4d3b280e86e4446059b65fb7f7da0f77ce8bfb1b..56dfd8daaad01e154aa88772acefec06
    });
  
    it('keeps the Print button available while the printer is offline', async () => {
+diff --git a/frontend/src/__tests__/pages/PrintersPagePhoneLayout3663.test.tsx b/frontend/src/__tests__/pages/PrintersPagePhoneLayout3663.test.tsx
+index 604715ec4d0b0348592e99d1f3301b98ba1a7d1c..adb5fcd35a4ca15e4dde890eaca816554dec8e0f 100644
+--- a/frontend/src/__tests__/pages/PrintersPagePhoneLayout3663.test.tsx
++++ b/frontend/src/__tests__/pages/PrintersPagePhoneLayout3663.test.tsx
+@@ -70,7 +70,7 @@ describe('PrintersPage at phone width (#3663)', () => {
+     expect(classesOf(bar)).not.toContain('w-full');
+   });
+ 
+-  it('sizes Pause and Stop to their label and lines them up with the icons', async () => {
++  it('sizes Pause and Stop to their label and lets the footer wrap', async () => {
+     setup();
+     const pause = await screen.findByRole('button', { name: 'Pause' });
+     const stop = await screen.findByRole('button', { name: 'Stop' });
+@@ -79,11 +79,6 @@ describe('PrintersPage at phone width (#3663)', () => {
+       expect(classesOf(button)).toContain('whitespace-nowrap');
+       expect(classesOf(button)).not.toContain('w-20');
+     }
+-    const group = pause.parentElement;
+-    // No ml-auto: wrapped onto their own line they start on the left.
+-    expect(classesOf(group)).not.toContain('ml-auto');
+-    const row = group?.parentElement ?? null;
+-    expect(classesOf(row)).toEqual(expect.arrayContaining(['flex-wrap', 'items-center', 'justify-between']));
+-    expect(classesOf(row)).not.toContain('items-start');
++    expect(classesOf(pause.parentElement)).toContain('flex-wrap');
+   });
+ });
 diff --git a/frontend/src/__tests__/pages/PrintersPagePrintControlWiring.test.tsx b/frontend/src/__tests__/pages/PrintersPagePrintControlWiring.test.tsx
 index 316ac48f6e9e79da23a6237f329560abee9d0c02..058caa71b843c985d581bb113aca02d75fba98f3 100644
 --- a/frontend/src/__tests__/pages/PrintersPagePrintControlWiring.test.tsx
@@ -162,6 +201,18 @@ index 316ac48f6e9e79da23a6237f329560abee9d0c02..058caa71b843c985d581bb113aca02d7
    });
  
    it('without printers:control the buttons are disabled and clicking sends nothing', async () => {
+diff --git a/frontend/src/i18n/locales/cs.ts b/frontend/src/i18n/locales/cs.ts
+index 27e34b7358dcee99ce8b4a856573065b9778d009..ffa63c14cbbd866abed04b7963d228ec46e135f4 100644
+--- a/frontend/src/i18n/locales/cs.ts
++++ b/frontend/src/i18n/locales/cs.ts
+@@ -385,6 +385,7 @@ export default {
+     },
+     // Card size
+     cardSize: {
++      extraSmall: 'Extra malé karty',
+       small: 'Malé karty',
+       medium: 'Střední karty',
+       large: 'Velké karty',
 diff --git a/frontend/src/i18n/locales/de.ts b/frontend/src/i18n/locales/de.ts
 index f7351a4d8f2cc1edc9b81b9b143738f8d591d2d1..0fba9db12cc2fc27143a110a1a0caa741a5fb73f 100644
 --- a/frontend/src/i18n/locales/de.ts

@@ -842,6 +842,33 @@ index d9bbcbc2c2372699f752316933e14ea960b82128..8c4e3c9e0d03486c84914330c823f082
  
    // Long-lived camera tokens (#1108, #2531)
    createLongLivedCameraToken: (payload: {
+diff --git a/frontend/src/i18n/locales/cs.ts b/frontend/src/i18n/locales/cs.ts
+index ffa63c14cbbd866abed04b7963d228ec46e135f4..cb78b57e205df3f142897d68d684ddfbb678a828 100644
+--- a/frontend/src/i18n/locales/cs.ts
++++ b/frontend/src/i18n/locales/cs.ts
+@@ -10005,6 +10005,22 @@ export default {
+       allow: 'Povolit',
+       deny: 'Zrušit',
+     },
++    orcaslicer: {
++      connecting: 'Připojování OrcaSliceru…',
++      errorTitle: 'OrcaSlicer nelze připojit',
++      enterTitle: 'Připojit OrcaSlicer',
++      enterCode: 'Zadejte kód zobrazený v OrcaSliceru.',
++      expired: 'Platnost této žádosti o přihlášení vypršela. Začněte znovu z OrcaSliceru.',
++      failed: 'Připojení OrcaSliceru selhalo. Začněte znovu z OrcaSliceru.',
++      title: 'Povolit OrcaSliceru připojení?',
++      device: 'Zařízení: {{name}}',
++      continue: 'Pokračovat',
++      codeNotFound: 'Tomuto kódu neodpovídá žádná žádost o přihlášení. Zkontrolujte ho, nebo začněte znovu z OrcaSliceru.',
++      permissions: 'OrcaSlicer bude moci zobrazit vaše tiskárny, nahrávat soubory do knihovny a přidávat tisky do fronty. Dostane vlastní klíč API, který můžete zrušit v Nastavení > Klíče API.',
++      deny: 'Zamítnout',
++      connected: 'Připojeno. Tuto kartu můžete zavřít a vrátit se do OrcaSliceru.',
++      denied: 'Připojení zamítnuto. Tuto kartu můžete zavřít.',
++    },
+   },
+   cameraTokens: {
+     scope: {
 diff --git a/frontend/src/i18n/locales/de.ts b/frontend/src/i18n/locales/de.ts
 index 0fba9db12cc2fc27143a110a1a0caa741a5fb73f..80a40697baeec3b8fa39fab64d9cf082799b44d6 100644
 --- a/frontend/src/i18n/locales/de.ts

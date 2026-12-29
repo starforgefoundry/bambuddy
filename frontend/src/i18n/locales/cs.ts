@@ -385,6 +385,7 @@ export default {
     },
     // Card size
     cardSize: {
+      extraSmall: 'Extra malé karty',
       small: 'Malé karty',
       medium: 'Střední karty',
       large: 'Velké karty',
@@ -10003,6 +10004,22 @@ export default {
       sharedData: '{{app}} uvidí vaše uživatelské jméno, e-mailovou adresu, skupiny a oprávnění. Nezíská vaše heslo ani vaši relaci Bambuddy.',
       allow: 'Povolit',
       deny: 'Zrušit',
+    },
+    orcaslicer: {
+      connecting: 'Připojování OrcaSliceru…',
+      errorTitle: 'OrcaSlicer nelze připojit',
+      enterTitle: 'Připojit OrcaSlicer',
+      enterCode: 'Zadejte kód zobrazený v OrcaSliceru.',
+      expired: 'Platnost této žádosti o přihlášení vypršela. Začněte znovu z OrcaSliceru.',
+      failed: 'Připojení OrcaSliceru selhalo. Začněte znovu z OrcaSliceru.',
+      title: 'Povolit OrcaSliceru připojení?',
+      device: 'Zařízení: {{name}}',
+      continue: 'Pokračovat',
+      codeNotFound: 'Tomuto kódu neodpovídá žádná žádost o přihlášení. Zkontrolujte ho, nebo začněte znovu z OrcaSliceru.',
+      permissions: 'OrcaSlicer bude moci zobrazit vaše tiskárny, nahrávat soubory do knihovny a přidávat tisky do fronty. Dostane vlastní klíč API, který můžete zrušit v Nastavení > Klíče API.',
+      deny: 'Zamítnout',
+      connected: 'Připojeno. Tuto kartu můžete zavřít a vrátit se do OrcaSliceru.',
+      denied: 'Připojení zamítnuto. Tuto kartu můžete zavřít.',
     },
   },
   cameraTokens: {

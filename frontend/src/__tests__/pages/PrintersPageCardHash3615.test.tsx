@@ -110,7 +110,7 @@ describe('PrintersPage card hash (#3615)', () => {
     window.history.pushState(null, '', '/#printer-card-2');
     mockApi([workshopPrinter, officePrinter]);
     render(<PrintersPage />);
-    await waitFor(() => expect(localStorage.getItem('printerCardSize')).toBe('2'));
+    await waitFor(() => expect(localStorage.getItem('printerCardSizeV2')).toBe('3'));
     await waitFor(() => expect(window.scrollTo).toHaveBeenCalled());
   });
 
