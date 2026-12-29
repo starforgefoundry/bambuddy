@@ -281,6 +281,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.lock
 
+      - name: Get the upstream release tags
+        run: git fetch --quiet https://github.com/maziggy/bambuddy 'refs/tags/v*:refs/tags/v*'
+
       - name: Upgrade from older releases and compare with a fresh install
         timeout-minutes: 10
         run: python scripts/check_postgres_upgrade.py --url postgresql://postgres:ci@localhost:5432/postgres
