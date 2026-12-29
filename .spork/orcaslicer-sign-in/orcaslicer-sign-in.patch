@@ -1,0 +1,1463 @@
+diff --git a/backend/app/api/routes/orcaslicer_connect.py b/backend/app/api/routes/orcaslicer_connect.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0bd2b4d48575b62028988b7c229debe70591ac3
+--- /dev/null
++++ b/backend/app/api/routes/orcaslicer_connect.py
+@@ -0,0 +1,270 @@
++"""Connect the Bambuddy plugin in OrcaSlicer with a device-code sign-in.
++
++The plugin calls ``POST /device`` and opens the returned verification page in
++the user's browser, showing the user code in OrcaSlicer. The user signs in
++there, types the code and approves. Meanwhile the plugin polls ``POST /device/token`` with its device
++code and, once approved, receives an API key that can read printer status,
++upload to the library and queue prints, nothing more.
++"""
++
++import hashlib
++import logging
++import secrets
++from datetime import datetime, timedelta, timezone
++
++from fastapi import APIRouter, Depends, HTTPException, Request
++from sqlalchemy import delete, select, update
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from backend.app.api.routes.connected_apps import require_signed_in_user
++from backend.app.core.auth import (
++    RequirePermissionIfAuthEnabled,
++    generate_api_key,
++    get_user_by_username,
++    is_auth_enabled,
++    token_outlived_its_session,
++)
++from backend.app.core.database import get_db
++from backend.app.core.permissions import Permission
++from backend.app.models.api_key import APIKey
++from backend.app.models.auth_ephemeral import AuthEphemeralToken, EventType, TokenType
++from backend.app.models.user import User
++from backend.app.schemas.connected_app import (
++    OrcaSlicerDeviceInfo,
++    OrcaSlicerDeviceRequest,
++    OrcaSlicerDeviceResponse,
++    OrcaSlicerDeviceTokenRequest,
++    OrcaSlicerDeviceTokenResponse,
++)
++
++logger = logging.getLogger(__name__)
++
++router = APIRouter(prefix="/connect", tags=["connected-apps"])
++
++API_KEY_NAME_PREFIX = "OrcaSlicer - "
++API_KEY_NAME_MAX_LENGTH = APIKey.__table__.c.name.type.length
++
++DEVICE_CODE_TTL = timedelta(minutes=10)
++POLL_INTERVAL_SECONDS = 2
++# Sign-in requests per IP in the rate-limit window (mfa.LOCKOUT_WINDOW).
++MAX_DEVICE_REQUESTS = 20
++
++# No 0/O or 1/I, so the code reads back the same from either screen.
++USER_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
++USER_CODE_GROUP_LENGTH = 4
++USER_CODE_GROUPS = 2
++
++USER_CODE_SEPARATOR = "-"
++
++VERIFICATION_PATH = "/connect"
++EXPIRED_OR_DENIED = "expired_or_denied"
++
++
++def _hash_device_code(device_code: str) -> str:
++    return hashlib.sha256(device_code.encode()).hexdigest()
++
++
++def _format_user_code(characters: str) -> str:
++    return USER_CODE_SEPARATOR.join(
++        characters[start : start + USER_CODE_GROUP_LENGTH]
++        for start in range(0, len(characters), USER_CODE_GROUP_LENGTH)
++    )
++
++
++def _new_user_code() -> str:
++    return _format_user_code(
++        "".join(secrets.choice(USER_CODE_ALPHABET) for _ in range(USER_CODE_GROUP_LENGTH * USER_CODE_GROUPS))
++    )
++
++
++def _normalize_user_code(typed: str) -> str:
++    """Accept the code as a person types it: any case, with or without the dash or spaces."""
++    return _format_user_code("".join(c for c in typed.upper() if c.isalnum()))
++
++
++def _live_request_filter(user_code: str):
++    return (
++        AuthEphemeralToken.token_type == TokenType.ORCASLICER_DEVICE,
++        AuthEphemeralToken.nonce == _normalize_user_code(user_code),
++        AuthEphemeralToken.expires_at > datetime.now(timezone.utc),
++    )
++
++
++async def _live_request(db: AsyncSession, user_code: str) -> AuthEphemeralToken | None:
++    result = await db.execute(select(AuthEphemeralToken).where(*_live_request_filter(user_code)))
++    return result.scalar_one_or_none()
++
++
++async def _live_request_or_404(db: AsyncSession, user_code: str) -> AuthEphemeralToken:
++    pending = await _live_request(db, user_code)
++    if pending is None:
++        raise HTTPException(404, "Sign-in request not found or expired")
++    return pending
++
++
++@router.post("/device", response_model=OrcaSlicerDeviceResponse)
++async def start_device_sign_in(
++    request: Request,
++    data: OrcaSlicerDeviceRequest,
++    db: AsyncSession = Depends(get_db, scope="function"),
++):
++    """Start a sign-in. Public: the plugin has no credentials yet."""
++    from backend.app.api.routes.auth import _get_client_ip
++    from backend.app.api.routes.mfa import check_rate_limit, record_failed_attempt
++
++    if not await is_auth_enabled(db):
++        raise HTTPException(400, "Authentication is not enabled")
++
++    client_ip = _get_client_ip(request)
++    await check_rate_limit(db, client_ip, event_type=EventType.ORCASLICER_DEVICE_IP, max_attempts=MAX_DEVICE_REQUESTS)
++    await record_failed_attempt(db, client_ip, event_type=EventType.ORCASLICER_DEVICE_IP)
++
++    now = datetime.now(timezone.utc)
++    await db.execute(
++        delete(AuthEphemeralToken).where(
++            AuthEphemeralToken.token_type == TokenType.ORCASLICER_DEVICE,
++            AuthEphemeralToken.expires_at < now,
++        )
++    )
++
++    user_code = _new_user_code()
++    while await _live_request(db, user_code) is not None:
++        user_code = _new_user_code()
++
++    device_code = secrets.token_urlsafe(32)
++    db.add(
++        AuthEphemeralToken.new_orcaslicer_device(
++            device_code_hash=_hash_device_code(device_code),
++            user_code=user_code,
++            device_name=data.device_name,
++            expires_at=now + DEVICE_CODE_TTL,
++        )
++    )
++    await db.commit()
++
++    return OrcaSlicerDeviceResponse(
++        device_code=device_code,
++        user_code=user_code,
++        verification_path=VERIFICATION_PATH,
++        expires_in=int(DEVICE_CODE_TTL.total_seconds()),
++        interval=POLL_INTERVAL_SECONDS,
++    )
++
++
++@router.get("/device/{user_code}", response_model=OrcaSlicerDeviceInfo)
++async def get_device_sign_in(
++    user_code: str,
++    db: AsyncSession = Depends(get_db, scope="function"),
++    user: User = Depends(require_signed_in_user),
++):
++    """What the consent screen shows."""
++    pending = await _live_request_or_404(db, user_code)
++    return OrcaSlicerDeviceInfo(user_code=pending.nonce, device_name=pending.challenge_id)
++
++
++@router.post("/device/{user_code}/approve")
++async def approve_device_sign_in(
++    user_code: str,
++    db: AsyncSession = Depends(get_db, scope="function"),
++    user: User | None = RequirePermissionIfAuthEnabled(Permission.API_KEYS_CREATE, Permission.QUEUE_CREATE),
++):
++    if not await is_auth_enabled(db):
++        raise HTTPException(400, "Authentication is not enabled")
++    # The dependency returns no user for API-key callers, and a key must not mint keys.
++    if user is None:
++        raise HTTPException(403, "API keys cannot create API keys")
++
++    await _live_request_or_404(db, user_code)
++    claimed = await db.execute(
++        update(AuthEphemeralToken)
++        .where(*_live_request_filter(user_code), AuthEphemeralToken.username.is_(None))
++        # The request is named after the user from this moment, so its session check counts from here.
++        .values(username=user.username, created_at=datetime.now(timezone.utc))
++    )
++    await db.commit()
++    if claimed.rowcount == 0:
++        raise HTTPException(409, "Sign-in request already approved")
++    return {"message": "Sign-in approved"}
++
++
++@router.post("/device/{user_code}/deny")
++async def deny_device_sign_in(
++    user_code: str,
++    db: AsyncSession = Depends(get_db, scope="function"),
++    user: User = Depends(require_signed_in_user),
++):
++    pending = await _live_request_or_404(db, user_code)
++    await db.delete(pending)
++    await db.commit()
++    return {"message": "Sign-in denied"}
++
++
++@router.post("/device/token", response_model=OrcaSlicerDeviceTokenResponse)
++async def poll_device_sign_in(
++    data: OrcaSlicerDeviceTokenRequest,
++    db: AsyncSession = Depends(get_db, scope="function"),
++):
++    """Polled by the plugin. Public: the device code is the credential."""
++    now = datetime.now(timezone.utc)
++    device_code_hash = _hash_device_code(data.device_code)
++    result = await db.execute(
++        select(AuthEphemeralToken.username).where(
++            AuthEphemeralToken.token == device_code_hash,
++            AuthEphemeralToken.token_type == TokenType.ORCASLICER_DEVICE,
++            AuthEphemeralToken.expires_at > now,
++        )
++    )
++    row = result.one_or_none()
++    if row is None:
++        raise HTTPException(404, EXPIRED_OR_DENIED)
++    if row.username is None:
++        return OrcaSlicerDeviceTokenResponse(status="pending")
++
++    # DELETE ... RETURNING makes the approval single use even under concurrent polls.
++    consumed = await db.execute(
++        delete(AuthEphemeralToken)
++        .where(
++            AuthEphemeralToken.token == device_code_hash,
++            AuthEphemeralToken.token_type == TokenType.ORCASLICER_DEVICE,
++            AuthEphemeralToken.username.is_not(None),
++        )
++        .returning(AuthEphemeralToken.username, AuthEphemeralToken.challenge_id, AuthEphemeralToken.created_at)
++    )
++    approved = consumed.one_or_none()
++    await db.commit()
++    if approved is None:
++        raise HTTPException(404, EXPIRED_OR_DENIED)
++    username, device_name, approved_at = approved
++    if await token_outlived_its_session(db, username, approved_at):
++        raise HTTPException(404, EXPIRED_OR_DENIED)
++
++    user = await get_user_by_username(db, username)
++    if user is None or not user.is_active:
++        raise HTTPException(404, EXPIRED_OR_DENIED)
++
++    full_key, key_hash, key_prefix = generate_api_key()
++    api_key = APIKey(
++        name=f"{API_KEY_NAME_PREFIX}{device_name}"[:API_KEY_NAME_MAX_LENGTH],
++        key_hash=key_hash,
++        key_prefix=key_prefix,
++        user_id=user.id,
++        can_queue=True,
++        can_control_printer=False,
++        can_read_status=True,
++        can_manage_library=True,
++        can_manage_inventory=False,
++        can_manage_maintenance=False,
++        can_manage_archives=False,
++        can_manage_projects=False,
++        can_access_cloud=False,
++        can_update_energy_cost=False,
++        can_send_notifications=False,
++        printer_ids=None,
++        expires_at=None,
++    )
++    db.add(api_key)
++    await db.commit()
++    await db.refresh(api_key)
++
++    logger.info("OrcaSlicer API key %s created for user %s", api_key.id, user.id)
++    return OrcaSlicerDeviceTokenResponse(status="approved", key=full_key, username=user.username)
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 737891a21e1e6c488aca3f0abf8ee03165a32b08..4ec7b2ff6fd6dd5c22601ca1c0643ba4592675fe 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -68,6 +68,7 @@ from backend.app.api.routes import (
+     obico,
+     octoeverywhere,
+     orca_cloud,
++    orcaslicer_connect,
+     overlay_branding,
+     pending_uploads,
+     pipeline_runs,
+@@ -12912,6 +12913,10 @@ PUBLIC_API_ROUTES = {
+     # Connected apps: the app's server swaps a code for the user's identity,
+     # authenticated by its client secret rather than a login token.
+     "/api/v1/connect/token",
++    # OrcaSlicer plugin sign-in: the plugin has no credentials yet when it
++    # starts the flow, then polls with its device code until a user approves.
++    "/api/v1/connect/device",
++    "/api/v1/connect/device/token",
+     # Version check for updates (no sensitive data)
+     "/api/v1/updates/version",
+     # Metrics endpoint handles its own prometheus_token authentication
+@@ -13438,6 +13443,7 @@ app.include_router(makerworld.router, prefix=app_settings.api_prefix)
+ app.include_router(manyfold.router, prefix=app_settings.api_prefix)
+ app.include_router(api_keys.router, prefix=app_settings.api_prefix)
+ app.include_router(connected_apps.router, prefix=app_settings.api_prefix)
++app.include_router(orcaslicer_connect.router, prefix=app_settings.api_prefix)
+ app.include_router(webhook.router, prefix=app_settings.api_prefix)
+ app.include_router(ams_history.router, prefix=app_settings.api_prefix)
+ app.include_router(printer_sensor_history.router, prefix=app_settings.api_prefix)
+diff --git a/backend/app/models/auth_ephemeral.py b/backend/app/models/auth_ephemeral.py
+index b024123867fe11a321343f0824e764d0b2ee2697..5ff85cb06ae5935cc49bb78670e11604e30a9c3b 100644
+--- a/backend/app/models/auth_ephemeral.py
++++ b/backend/app/models/auth_ephemeral.py
+@@ -43,6 +43,7 @@ class TokenType(str, Enum):
+     EMAIL_OTP_SETUP = "email_otp_setup"
+     SLICER_DOWNLOAD = "slicer_download"
+     CONNECT_CODE = "connect_code"
++    ORCASLICER_DEVICE = "orca_device"
+     # Written as bare strings where they are used; listed here so every kind is
+     # known (see test_token_outlived_session).
+     WEBSOCKET = "websocket"
+@@ -66,6 +67,7 @@ class EventType(str, Enum):
+     PASSWORD_RESET_IP = "password_reset_ip"
+     CONNECT_TOKEN_CLIENT = "connect_client"
+     CONNECT_TOKEN_IP = "connect_ip"
++    ORCASLICER_DEVICE_IP = "orca_device_ip"
+ 
+ 
+ class AuthEphemeralToken(Base):
+@@ -136,6 +138,28 @@ class AuthEphemeralToken(Base):
+             **({"created_at": created_at} if created_at is not None else {}),
+         )
+ 
++    @classmethod
++    def new_orcaslicer_device(
++        cls,
++        device_code_hash: str,
++        user_code: str,
++        device_name: str,
++        expires_at: datetime,
++    ) -> AuthEphemeralToken:
++        """Create a pending OrcaSlicer device sign-in.
++
++        Only the SHA-256 of the device code is stored (``token``). Field reuse:
++        ``nonce`` holds the user code shown in OrcaSlicer, ``challenge_id`` the
++        device name, and ``username`` stays empty until a user approves.
++        """
++        return cls(
++            token=device_code_hash,
++            token_type=TokenType.ORCASLICER_DEVICE,
++            nonce=user_code,
++            challenge_id=device_name,
++            expires_at=expires_at,
++        )
++
+ 
+ class AuthRateLimitEvent(Base):
+     """Timestamped events used for sliding-window rate limiting."""
+diff --git a/backend/app/schemas/connected_app.py b/backend/app/schemas/connected_app.py
+index 320763f7b4956151546e38a9c9cbc500ace59820..8ea0fc6ceb0afb2525a4fddfa9c33546082e3740 100644
+--- a/backend/app/schemas/connected_app.py
++++ b/backend/app/schemas/connected_app.py
+@@ -109,3 +109,38 @@ class ConnectedUser(BaseModel):
+ class ConnectTokenResponse(BaseModel):
+     user: ConnectedUser
+     issued_at: datetime
++
++
++ORCASLICER_DEFAULT_DEVICE_NAME = "OrcaSlicer"
++
++
++class OrcaSlicerDeviceRequest(BaseModel):
++    device_name: str = Field(default=ORCASLICER_DEFAULT_DEVICE_NAME, max_length=100)
++
++    @field_validator("device_name")
++    @classmethod
++    def _strip_device_name(cls, value: str) -> str:
++        return value.strip() or ORCASLICER_DEFAULT_DEVICE_NAME
++
++
++class OrcaSlicerDeviceResponse(BaseModel):
++    device_code: str
++    user_code: str
++    verification_path: str
++    expires_in: int
++    interval: int
++
++
++class OrcaSlicerDeviceInfo(BaseModel):
++    user_code: str
++    device_name: str
++
++
++class OrcaSlicerDeviceTokenRequest(BaseModel):
++    device_code: str = Field(min_length=1, max_length=128)
++
++
++class OrcaSlicerDeviceTokenResponse(BaseModel):
++    status: Literal["pending", "approved"]
++    key: str | None = None
++    username: str | None = None
+diff --git a/backend/tests/integration/test_orcaslicer_connect.py b/backend/tests/integration/test_orcaslicer_connect.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d526056d139d90dbe583b3ba7d7832045d56196a
+--- /dev/null
++++ b/backend/tests/integration/test_orcaslicer_connect.py
+@@ -0,0 +1,237 @@
++"""OrcaSlicer plugin device sign-in: a signed-in user approves, the plugin gets a scoped API key."""
++
++import re
++from datetime import datetime, timedelta, timezone
++
++import pytest
++from httpx import AsyncClient
++from sqlalchemy import func, select, update
++
++from backend.app.models.api_key import APIKey
++from backend.app.models.auth_ephemeral import AuthEphemeralToken, TokenType
++
++BASE_URL = "/api/v1/connect/device"
++TOKEN_URL = f"{BASE_URL}/token"
++USER_CODE_PATTERN = r"^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$"
++
++
++def _auth(token: str) -> dict:
++    return {"Authorization": f"Bearer {token}"}
++
++
++@pytest.fixture
++async def admin_token(async_client: AsyncClient) -> str:
++    await async_client.post(
++        "/api/v1/auth/setup",
++        json={"auth_enabled": True, "admin_username": "orcaadmin", "admin_password": "AdminPass1!"},
++    )
++    login = await async_client.post("/api/v1/auth/login", json={"username": "orcaadmin", "password": "AdminPass1!"})
++    return login.json()["access_token"]
++
++
++async def _user_in_group(async_client: AsyncClient, admin_token: str, group_name: str, username: str) -> dict:
++    groups = (await async_client.get("/api/v1/groups/", headers=_auth(admin_token))).json()
++    group = next(g for g in groups if g["name"] == group_name)
++    user = (
++        await async_client.post(
++            "/api/v1/users/",
++            headers=_auth(admin_token),
++            json={"username": username, "password": "Userpass1!", "group_ids": [group["id"]]},
++        )
++    ).json()
++    login = await async_client.post("/api/v1/auth/login", json={"username": username, "password": "Userpass1!"})
++    return {"id": user["id"], "token": login.json()["access_token"]}
++
++
++async def _start(async_client: AsyncClient, device_name: str = "Workshop PC") -> dict:
++    response = await async_client.post(BASE_URL, json={"device_name": device_name})
++    assert response.status_code == 200, response.text
++    return response.json()
++
++
++async def _poll(async_client: AsyncClient, device_code: str):
++    return await async_client.post(TOKEN_URL, json={"device_code": device_code})
++
++
++async def _key_count(db_session) -> int:
++    return (await db_session.execute(select(func.count()).select_from(APIKey))).scalar_one()
++
++
++async def _device_rows(db_session) -> list[AuthEphemeralToken]:
++    result = await db_session.execute(
++        select(AuthEphemeralToken).where(AuthEphemeralToken.token_type == TokenType.ORCASLICER_DEVICE)
++    )
++    return list(result.scalars().all())
++
++
++class TestOrcaSlicerDeviceSignIn:
++    async def test_auth_disabled_refuses_to_start(self, async_client, db_session):
++        response = await async_client.post(BASE_URL, json={"device_name": "Workshop PC"})
++        assert response.status_code == 400
++        assert await _device_rows(db_session) == []
++
++    async def test_start_is_public_and_stores_only_the_hash(self, async_client, admin_token, db_session):
++        body = await _start(async_client, "  Workshop PC  ")
++
++        assert re.match(USER_CODE_PATTERN, body["user_code"])
++        assert body["verification_path"] == "/connect"
++        assert body["expires_in"] == 600
++        assert body["interval"] == 2
++
++        (row,) = await _device_rows(db_session)
++        assert row.token != body["device_code"]
++        assert row.nonce == body["user_code"]
++        assert row.challenge_id == "Workshop PC"
++        assert row.username is None
++
++    async def test_device_name_is_limited(self, async_client, admin_token):
++        response = await async_client.post(BASE_URL, json={"device_name": "x" * 101})
++        assert response.status_code == 422
++
++    async def test_pending_poll(self, async_client, admin_token):
++        body = await _start(async_client)
++        response = await _poll(async_client, body["device_code"])
++        assert response.status_code == 200
++        assert response.json() == {"status": "pending", "key": None, "username": None}
++
++    async def test_consent_info(self, async_client, admin_token):
++        body = await _start(async_client)
++        response = await async_client.get(f"{BASE_URL}/{body['user_code']}", headers=_auth(admin_token))
++        assert response.status_code == 200
++        assert response.json() == {"user_code": body["user_code"], "device_name": "Workshop PC"}
++
++        missing = await async_client.get(f"{BASE_URL}/ABCD-EFGH", headers=_auth(admin_token))
++        assert missing.status_code == 404
++
++    async def test_typed_code_ignores_case_dash_and_spaces(self, async_client, admin_token):
++        body = await _start(async_client)
++        typed = f" {body['user_code'].replace('-', ' ').lower()} "
++        response = await async_client.get(f"{BASE_URL}/{typed}", headers=_auth(admin_token))
++        assert response.status_code == 200
++        assert response.json()["user_code"] == body["user_code"]
++
++    async def test_approve_then_poll_returns_scoped_key_once(self, async_client, admin_token, db_session):
++        admin_id = (await async_client.get("/api/v1/auth/me", headers=_auth(admin_token))).json()["id"]
++        body = await _start(async_client)
++
++        approve = await async_client.post(f"{BASE_URL}/{body['user_code']}/approve", headers=_auth(admin_token))
++        assert approve.status_code == 200, approve.text
++        again = await async_client.post(f"{BASE_URL}/{body['user_code']}/approve", headers=_auth(admin_token))
++        assert again.status_code == 409
++
++        response = await _poll(async_client, body["device_code"])
++        assert response.status_code == 200, response.text
++        result = response.json()
++        assert result["status"] == "approved"
++        assert result["key"].startswith("bb_")
++        assert result["username"] == "orcaadmin"
++        assert await _device_rows(db_session) == []
++
++        key = (await db_session.execute(select(APIKey))).scalar_one()
++        assert key.name == "OrcaSlicer - Workshop PC"
++        assert key.user_id == admin_id
++        assert key.can_read_status and key.can_manage_library and key.can_queue
++        assert not any(
++            [
++                key.can_control_printer,
++                key.can_manage_inventory,
++                key.can_manage_maintenance,
++                key.can_manage_archives,
++                key.can_manage_projects,
++                key.can_access_cloud,
++                key.can_update_energy_cost,
++                key.can_send_notifications,
++            ]
++        )
++        assert key.printer_ids is None
++        assert key.expires_at is None
++
++        status = await async_client.get("/api/v1/printers/", headers={"X-API-Key": result["key"]})
++        assert status.status_code == 200
++
++        second = await _poll(async_client, body["device_code"])
++        assert second.status_code == 404
++        assert second.json() == {"detail": "expired_or_denied"}
++
++    async def test_deny_ends_the_request(self, async_client, admin_token, db_session):
++        body = await _start(async_client)
++        deny = await async_client.post(f"{BASE_URL}/{body['user_code']}/deny", headers=_auth(admin_token))
++        assert deny.status_code == 200
++
++        response = await _poll(async_client, body["device_code"])
++        assert response.status_code == 404
++        assert response.json() == {"detail": "expired_or_denied"}
++        assert await _key_count(db_session) == 0
++
++        missing = await async_client.post(f"{BASE_URL}/{body['user_code']}/deny", headers=_auth(admin_token))
++        assert missing.status_code == 404
++
++    async def test_expired_request(self, async_client, admin_token, db_session):
++        body = await _start(async_client)
++        await db_session.execute(
++            update(AuthEphemeralToken)
++            .where(AuthEphemeralToken.token_type == TokenType.ORCASLICER_DEVICE)
++            .values(expires_at=datetime.now(timezone.utc) - timedelta(seconds=1))
++        )
++        await db_session.commit()
++
++        approve = await async_client.post(f"{BASE_URL}/{body['user_code']}/approve", headers=_auth(admin_token))
++        assert approve.status_code == 404
++        response = await _poll(async_client, body["device_code"])
++        assert response.status_code == 404
++        assert response.json() == {"detail": "expired_or_denied"}
++
++    async def test_approval_from_before_the_users_session_is_refused(self, async_client, admin_token, db_session):
++        body = await _start(async_client)
++        approve = await async_client.post(f"{BASE_URL}/{body['user_code']}/approve", headers=_auth(admin_token))
++        assert approve.status_code == 200, approve.text
++        await db_session.execute(
++            update(AuthEphemeralToken)
++            .where(AuthEphemeralToken.token_type == TokenType.ORCASLICER_DEVICE)
++            .values(created_at=datetime(2000, 1, 1, tzinfo=timezone.utc))
++        )
++        await db_session.commit()
++
++        response = await _poll(async_client, body["device_code"])
++        assert response.status_code == 404
++        assert await _key_count(db_session) == 0
++
++    async def test_unknown_device_code(self, async_client, admin_token):
++        response = await _poll(async_client, "not-a-real-code")
++        assert response.status_code == 404
++
++    async def test_api_key_cannot_approve(self, async_client, admin_token, db_session):
++        key = (
++            await async_client.post("/api/v1/api-keys/", headers=_auth(admin_token), json={"name": "script"})
++        ).json()["key"]
++        body = await _start(async_client)
++        for headers in ({"X-API-Key": key}, _auth(key)):
++            response = await async_client.post(f"{BASE_URL}/{body['user_code']}/approve", headers=headers)
++            assert response.status_code == 403
++        (row,) = await _device_rows(db_session)
++        assert row.username is None
++
++    @pytest.mark.parametrize(
++        ("group_name", "username"),
++        [
++            # Operators can queue but not create API keys.
++            ("Operators", "orcaop"),
++            ("Viewers", "orcaviewer"),
++        ],
++    )
++    async def test_requires_api_key_create_permission(
++        self, async_client, admin_token, db_session, group_name, username
++    ):
++        member = await _user_in_group(async_client, admin_token, group_name, username)
++        body = await _start(async_client)
++        response = await async_client.post(f"{BASE_URL}/{body['user_code']}/approve", headers=_auth(member["token"]))
++        assert response.status_code == 403
++        (row,) = await _device_rows(db_session)
++        assert row.username is None
++
++    async def test_consent_endpoints_require_sign_in(self, async_client, admin_token):
++        body = await _start(async_client)
++        code = body["user_code"]
++        assert (await async_client.get(f"{BASE_URL}/{code}")).status_code == 401
++        assert (await async_client.post(f"{BASE_URL}/{code}/approve")).status_code == 401
++        assert (await async_client.post(f"{BASE_URL}/{code}/deny")).status_code == 401
+diff --git a/backend/tests/integration/test_token_outlived_session.py b/backend/tests/integration/test_token_outlived_session.py
+index a113f8bd3d93d29f5ecf08a603a1aaeace87a984..9e0ad3da925f04b6c0692d5e0b9ee2fddec31f24 100644
+--- a/backend/tests/integration/test_token_outlived_session.py
++++ b/backend/tests/integration/test_token_outlived_session.py
+@@ -168,6 +168,7 @@ async def test_every_token_kind_named_after_a_user_is_covered():
+         TokenType.OIDC_EXCHANGE.value,
+         TokenType.EMAIL_OTP_SETUP.value,
+         TokenType.CONNECT_CODE.value,
++        TokenType.ORCASLICER_DEVICE.value,  # test_orcaslicer_connect.py
+     }
+     named_by_nobody = {
+         TokenType.OIDC_STATE.value,  # before anyone is signed in
+diff --git a/backend/tests/unit/test_route_auth_coverage.py b/backend/tests/unit/test_route_auth_coverage.py
+index 4ed70f98fb23a35e4f17930707aae3ac9e302b0b..cf855cb0e517c4925f85e1021f6ae1e6b58a7b14 100644
+--- a/backend/tests/unit/test_route_auth_coverage.py
++++ b/backend/tests/unit/test_route_auth_coverage.py
+@@ -72,6 +72,12 @@ _PUBLIC_ROUTES: frozenset[tuple[str, str]] = frozenset(
+         # secret (bcrypt-verified) plus a single-use, 60 s, PKCE-bound code in the body are the auth;
+         # rate-limited per client and per IP. Refuses outright while Bambuddy auth is disabled.
+         ("POST", "/api/v1/connect/token"),
++        # OrcaSlicer device sign-in start — creates only a pending, 10-minute request that does
++        # nothing until a signed-in user approves it. Rate-limited per IP; refused while auth is off.
++        ("POST", "/api/v1/connect/device"),
++        # OrcaSlicer device poll — the random 256-bit device code in the body is the credential;
++        # it yields a key only after a user with api_keys:create and queue:create approved, and only once.
++        ("POST", "/api/v1/connect/device/token"),
+         # 2FA send + verify — issued after password check; pre-auth token in cookie is the auth.
+         ("POST", "/api/v1/auth/2fa/email/send"),
+         ("POST", "/api/v1/auth/2fa/verify"),
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index 1de50d32b163edfcd044c9dd75c4bfa6be71e435..5243702a3a77ff4357e50679134d486a5107507c 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -40,6 +40,7 @@ const ModelSourcesPage = lazyPage(() => import('./pages/ModelSourcesPage'), 'Mod
+ const SystemInfoPage = lazyPage(() => import('./pages/SystemInfoPage'), 'SystemInfoPage');
+ const LoginPage = lazyPage(() => import('./pages/LoginPage'), 'LoginPage');
+ const ConnectAuthorizePage = lazyPage(() => import('./pages/ConnectAuthorizePage'), 'ConnectAuthorizePage');
++const ConnectOrcaSlicerPage = lazyPage(() => import('./pages/ConnectOrcaSlicerPage'), 'ConnectOrcaSlicerPage');
+ const SetupPage = lazyPage(() => import('./pages/SetupPage'), 'SetupPage');
+ const NotificationsPage = lazyPage(() => import('./pages/NotificationsPage'), 'NotificationsPage');
+ const GCodeViewerPage = lazyPage(() => import('./pages/GCodeViewerPage'), 'GCodeViewerPage');
+@@ -207,6 +208,9 @@ function App() {
+                     so it also fits inside the sidebar iframe of the app asking. */}
+                 <Route path="/connect/authorize" element={<ProtectedRoute><ConnectAuthorizePage /></ProtectedRoute>} />
+ 
++                {/* OrcaSlicer plugin sign-in, opened in the browser */}
++                <Route path="/connect" element={<ProtectedRoute><ConnectOrcaSlicerPage /></ProtectedRoute>} />
++
+                 {/* Camera page - standalone, no layout, no WebSocket (doesn't need real-time updates) */}
+                 <Route path="/camera/:printerId" element={<CameraPage />} />
+ 
+diff --git a/frontend/src/__tests__/pages/ConnectOrcaSlicerPage.test.tsx b/frontend/src/__tests__/pages/ConnectOrcaSlicerPage.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..862094376ed81c2707c9ce73908a40b091293bab
+--- /dev/null
++++ b/frontend/src/__tests__/pages/ConnectOrcaSlicerPage.test.tsx
+@@ -0,0 +1,112 @@
++/**
++ * OrcaSlicer plugin sign-in approval page.
++ *
++ * The user must type the code shown in OrcaSlicer: a link can't carry it in,
++ * so a request someone else started can't be approved with one click.
++ */
++import { describe, it, expect, vi, afterEach } from 'vitest';
++import { render, screen } from '@testing-library/react';
++import userEvent from '@testing-library/user-event';
++import { MemoryRouter } from 'react-router-dom';
++import { api, ApiError } from '../../api/client';
++
++const mockUseAuth = { authEnabled: true, loading: false, user: { username: 'martin' } };
++vi.mock('../../contexts/AuthContext', async (importOriginal) => {
++  const actual = await importOriginal<typeof import('../../contexts/AuthContext')>();
++  return { ...actual, useAuth: () => mockUseAuth };
++});
++
++import { ConnectOrcaSlicerPage } from '../../pages/ConnectOrcaSlicerPage';
++
++const USER_CODE = 'ABCD-EFGH';
++
++function renderAt(search = '') {
++  return render(
++    <MemoryRouter initialEntries={[`/connect${search}`]}>
++      <ConnectOrcaSlicerPage />
++    </MemoryRouter>,
++  );
++}
++
++function mockDevice() {
++  return vi.spyOn(api, 'getOrcaSlicerDevice').mockResolvedValue({ user_code: USER_CODE, device_name: 'Workshop PC' });
++}
++
++async function enterCode(code: string) {
++  await userEvent.type(screen.getByRole('textbox', { name: 'Enter the code shown in OrcaSlicer.' }), code);
++  await userEvent.click(screen.getByRole('button', { name: 'Continue' }));
++}
++
++afterEach(() => {
++  vi.restoreAllMocks();
++});
++
++describe('ConnectOrcaSlicerPage', () => {
++  it('ignores a code in the link and asks for it instead', async () => {
++    const get = mockDevice();
++
++    renderAt(`?code=${USER_CODE}`);
++
++    expect(screen.getByRole('textbox', { name: 'Enter the code shown in OrcaSlicer.' })).toHaveValue('');
++    expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled();
++    expect(get).not.toHaveBeenCalled();
++  });
++
++  it('lets the user retry a code that matches no request', async () => {
++    vi.spyOn(api, 'getOrcaSlicerDevice').mockRejectedValue(new ApiError('Sign-in request not found or expired', 404));
++
++    renderAt();
++    await enterCode('wxyz-2345');
++
++    expect(
++      await screen.findByText('No sign-in request matches this code. Check it, or start again from OrcaSlicer.'),
++    ).toBeInTheDocument();
++    expect(screen.getByRole('textbox', { name: 'Enter the code shown in OrcaSlicer.' })).toHaveValue('WXYZ-2345');
++  });
++
++  it('looks up the typed code, then approves', async () => {
++    const get = mockDevice();
++    const approve = vi.spyOn(api, 'approveOrcaSlicerDevice').mockResolvedValue({ message: 'Sign-in approved' });
++
++    renderAt();
++    await enterCode('abcd-efgh');
++
++    expect(await screen.findByText('Allow OrcaSlicer to connect?')).toBeInTheDocument();
++    expect(get).toHaveBeenCalledWith(USER_CODE);
++    expect(screen.getByText('Signed in to Bambuddy as martin')).toBeInTheDocument();
++    expect(screen.getByText('Device: Workshop PC')).toBeInTheDocument();
++    expect(screen.getByText(USER_CODE)).toBeInTheDocument();
++    expect(approve).not.toHaveBeenCalled();
++
++    await userEvent.click(screen.getByRole('button', { name: 'Allow' }));
++
++    expect(approve).toHaveBeenCalledWith(USER_CODE);
++    expect(await screen.findByText('Connected. You can close this tab and return to OrcaSlicer.')).toBeInTheDocument();
++  });
++
++  it('deny rejects the request without approving', async () => {
++    mockDevice();
++    const approve = vi.spyOn(api, 'approveOrcaSlicerDevice');
++    const deny = vi.spyOn(api, 'denyOrcaSlicerDevice').mockResolvedValue({ message: 'Sign-in denied' });
++
++    renderAt();
++    await enterCode(USER_CODE);
++    await userEvent.click(await screen.findByRole('button', { name: 'Deny' }));
++
++    expect(deny).toHaveBeenCalledWith(USER_CODE);
++    expect(approve).not.toHaveBeenCalled();
++    expect(await screen.findByText('Connection denied. You can close this tab.')).toBeInTheDocument();
++  });
++
++  it('shows an error when approval fails', async () => {
++    mockDevice();
++    vi.spyOn(api, 'approveOrcaSlicerDevice').mockRejectedValue(new ApiError('Missing required permissions', 403));
++
++    renderAt();
++    await enterCode(USER_CODE);
++    await userEvent.click(await screen.findByRole('button', { name: 'Allow' }));
++
++    expect(await screen.findByText("Can't connect OrcaSlicer")).toBeInTheDocument();
++    expect(screen.getByText('Missing required permissions')).toBeInTheDocument();
++  });
++});
+diff --git a/frontend/src/api/client.ts b/frontend/src/api/client.ts
+index f8e19a1831a6d948de2a26a28a50fb1901fcd6dc..db7775c3ab7786024f5087c0ba235815b287b680 100644
+--- a/frontend/src/api/client.ts
++++ b/frontend/src/api/client.ts
+@@ -374,6 +374,11 @@ export interface ConnectAuthorizeInfo {
+   already_granted: boolean;
+ }
+ 
++export interface OrcaSlicerDevice {
++  user_code: string;
++  device_name: string;
++}
++
+ // One row of the token-authenticated Cam Wall feed (#2531). Deliberately
+ // smaller than PrinterStatus: no serial, no IP, no print filename — a kiosk URL
+ // is not a secret, so the payload behind it must not be either.
+@@ -7840,6 +7845,16 @@ export const api = {
+       method: 'POST',
+       body: JSON.stringify(payload),
+     }),
++  getOrcaSlicerDevice: (userCode: string) =>
++    request<OrcaSlicerDevice>(`/connect/device/${encodeURIComponent(userCode)}`),
++  approveOrcaSlicerDevice: (userCode: string) =>
++    request<{ message: string }>(`/connect/device/${encodeURIComponent(userCode)}/approve`, {
++      method: 'POST',
++    }),
++  denyOrcaSlicerDevice: (userCode: string) =>
++    request<{ message: string }>(`/connect/device/${encodeURIComponent(userCode)}/deny`, {
++      method: 'POST',
++    }),
+ 
+   // Long-lived camera tokens (#1108, #2531)
+   createLongLivedCameraToken: (payload: {
+diff --git a/frontend/src/i18n/locales/de.ts b/frontend/src/i18n/locales/de.ts
+index 1ad6daf43de6d23f48b9eadccfe9ff90ae301325..3d5e81b30bd65cdc0e9646c4c079809ee4246f00 100644
+--- a/frontend/src/i18n/locales/de.ts
++++ b/frontend/src/i18n/locales/de.ts
+@@ -8524,6 +8524,22 @@ export default {
+       allow: 'Erlauben',
+       deny: 'Abbrechen',
+     },
++    orcaslicer: {
++      connecting: 'OrcaSlicer wird verbunden…',
++      errorTitle: 'OrcaSlicer kann nicht verbunden werden',
++      enterTitle: 'OrcaSlicer verbinden',
++      enterCode: 'Gib den in OrcaSlicer angezeigten Code ein.',
++      expired: 'Diese Anmeldeanfrage ist abgelaufen. Starte sie in OrcaSlicer erneut.',
++      failed: 'Verbindung mit OrcaSlicer fehlgeschlagen. Starte die Anmeldung in OrcaSlicer erneut.',
++      title: 'OrcaSlicer die Verbindung erlauben?',
++      device: 'Gerät: {{name}}',
++      continue: 'Weiter',
++      codeNotFound: 'Zu diesem Code gibt es keine Anmeldeanfrage. Prüfe ihn oder starte erneut in OrcaSlicer.',
++      permissions: 'OrcaSlicer kann deine Drucker sehen, Dateien in die Bibliothek hochladen und Drucke zur Warteschlange hinzufügen. Dafür bekommt es einen eigenen API-Schlüssel, den du unter Einstellungen > API-Schlüssel widerrufen kannst.',
++      deny: 'Ablehnen',
++      connected: 'Verbunden. Du kannst diesen Tab schließen und zu OrcaSlicer zurückkehren.',
++      denied: 'Verbindung abgelehnt. Du kannst diesen Tab schließen.',
++    },
+   },
+   cameraTokens: {
+     scope: {
+diff --git a/frontend/src/i18n/locales/en.ts b/frontend/src/i18n/locales/en.ts
+index 6416e515cc54b218de43a3e89058114503479db0..a8aba68db2a5a8771006a130df204022fb78291c 100644
+--- a/frontend/src/i18n/locales/en.ts
++++ b/frontend/src/i18n/locales/en.ts
+@@ -8577,6 +8577,22 @@ export default {
+       allow: 'Allow',
+       deny: 'Cancel',
+     },
++    orcaslicer: {
++      connecting: 'Connecting OrcaSlicer…',
++      errorTitle: 'Can\'t connect OrcaSlicer',
++      enterTitle: 'Connect OrcaSlicer',
++      enterCode: 'Enter the code shown in OrcaSlicer.',
++      expired: 'This sign-in request expired. Start again from OrcaSlicer.',
++      failed: 'Connecting OrcaSlicer failed. Start again from OrcaSlicer.',
++      title: 'Allow OrcaSlicer to connect?',
++      device: 'Device: {{name}}',
++      continue: 'Continue',
++      codeNotFound: 'No sign-in request matches this code. Check it, or start again from OrcaSlicer.',
++      permissions: 'OrcaSlicer will be able to view your printers, upload files to the library and add prints to the queue. It gets its own API key, which you can revoke in Settings > API Keys.',
++      deny: 'Deny',
++      connected: 'Connected. You can close this tab and return to OrcaSlicer.',
++      denied: 'Connection denied. You can close this tab.',
++    },
+   },
+   cameraTokens: {
+     scope: {
+diff --git a/frontend/src/i18n/locales/es.ts b/frontend/src/i18n/locales/es.ts
+index 354a9bbeaac2e6af29a73ca275fa327f582e4744..1a023c97914dd6c308de0c5b8d9b321c5b3d1a05 100644
+--- a/frontend/src/i18n/locales/es.ts
++++ b/frontend/src/i18n/locales/es.ts
+@@ -8532,6 +8532,22 @@ export default {
+       allow: 'Permitir',
+       deny: 'Cancelar',
+     },
++    orcaslicer: {
++      connecting: 'Conectando OrcaSlicer…',
++      errorTitle: 'No se puede conectar OrcaSlicer',
++      enterTitle: 'Conectar OrcaSlicer',
++      enterCode: 'Introduce el código que muestra OrcaSlicer.',
++      expired: 'Esta solicitud de inicio de sesión ha caducado. Vuelve a empezar desde OrcaSlicer.',
++      failed: 'No se pudo conectar OrcaSlicer. Vuelve a empezar desde OrcaSlicer.',
++      title: '¿Permitir que OrcaSlicer se conecte?',
++      device: 'Dispositivo: {{name}}',
++      continue: 'Continuar',
++      codeNotFound: 'Ninguna solicitud de inicio de sesión coincide con este código. Revísalo o vuelve a empezar desde OrcaSlicer.',
++      permissions: 'OrcaSlicer podrá ver tus impresoras, subir archivos a la biblioteca y añadir impresiones a la cola. Recibe su propia clave API, que puedes revocar en Ajustes > Claves API.',
++      deny: 'Denegar',
++      connected: 'Conectado. Puedes cerrar esta pestaña y volver a OrcaSlicer.',
++      denied: 'Conexión denegada. Puedes cerrar esta pestaña.',
++    },
+   },
+   cameraTokens: {
+     scope: {
+diff --git a/frontend/src/i18n/locales/fr.ts b/frontend/src/i18n/locales/fr.ts
+index 46094c1137693f7aee8ab487d0b32015cfd66e4d..f0df75079790d4326330c951780749efa68aaba8 100644
+--- a/frontend/src/i18n/locales/fr.ts
++++ b/frontend/src/i18n/locales/fr.ts
+@@ -8510,6 +8510,22 @@ export default {
+       allow: 'Autoriser',
+       deny: 'Annuler',
+     },
++    orcaslicer: {
++      connecting: 'Connexion d\'OrcaSlicer…',
++      errorTitle: 'Impossible de connecter OrcaSlicer',
++      enterTitle: 'Connecter OrcaSlicer',
++      enterCode: 'Saisissez le code affiché dans OrcaSlicer.',
++      expired: 'Cette demande de connexion a expiré. Recommencez depuis OrcaSlicer.',
++      failed: 'La connexion d\'OrcaSlicer a échoué. Recommencez depuis OrcaSlicer.',
++      title: 'Autoriser OrcaSlicer à se connecter ?',
++      device: 'Appareil : {{name}}',
++      continue: 'Continuer',
++      codeNotFound: 'Aucune demande de connexion ne correspond à ce code. Vérifiez-le ou recommencez depuis OrcaSlicer.',
++      permissions: 'OrcaSlicer pourra voir vos imprimantes, téléverser des fichiers dans la bibliothèque et ajouter des impressions à la file d\'attente. Il reçoit sa propre clé API, que vous pouvez révoquer dans Paramètres > Clés API.',
++      deny: 'Refuser',
++      connected: 'Connecté. Vous pouvez fermer cet onglet et revenir à OrcaSlicer.',
++      denied: 'Connexion refusée. Vous pouvez fermer cet onglet.',
++    },
+   },
+   cameraTokens: {
+     scope: {
+diff --git a/frontend/src/i18n/locales/it.ts b/frontend/src/i18n/locales/it.ts
+index 9718139663a0370fbb781a5e9b87e80839acf21a..a9175bf4d341bd988fd316882ed531fe1fe94a4c 100644
+--- a/frontend/src/i18n/locales/it.ts
++++ b/frontend/src/i18n/locales/it.ts
+@@ -8509,6 +8509,22 @@ export default {
+       allow: 'Consenti',
+       deny: 'Annulla',
+     },
++    orcaslicer: {
++      connecting: 'Collegamento di OrcaSlicer…',
++      errorTitle: 'Impossibile collegare OrcaSlicer',
++      enterTitle: 'Collega OrcaSlicer',
++      enterCode: 'Inserisci il codice mostrato in OrcaSlicer.',
++      expired: 'Questa richiesta di accesso è scaduta. Ricomincia da OrcaSlicer.',
++      failed: 'Collegamento di OrcaSlicer non riuscito. Ricomincia da OrcaSlicer.',
++      title: 'Consentire a OrcaSlicer di collegarsi?',
++      device: 'Dispositivo: {{name}}',
++      continue: 'Continua',
++      codeNotFound: 'Nessuna richiesta di accesso corrisponde a questo codice. Controllalo o ricomincia da OrcaSlicer.',
++      permissions: 'OrcaSlicer potrà vedere le tue stampanti, caricare file nella libreria e aggiungere stampe alla coda. Riceve una propria chiave API, che puoi revocare in Impostazioni > Chiavi API.',
++      deny: 'Nega',
++      connected: 'Collegato. Puoi chiudere questa scheda e tornare a OrcaSlicer.',
++      denied: 'Collegamento negato. Puoi chiudere questa scheda.',
++    },
+   },
+   cameraTokens: {
+     scope: {
+diff --git a/frontend/src/i18n/locales/ja.ts b/frontend/src/i18n/locales/ja.ts
+index ec772413d6c2a600a9afc7c813372408fbe5d757..de4be7b42fb9ba964735683efaa47e4f6cf3da13 100644
+--- a/frontend/src/i18n/locales/ja.ts
++++ b/frontend/src/i18n/locales/ja.ts
+@@ -8523,6 +8523,22 @@ export default {
+       allow: '許可',
+       deny: 'キャンセル',
+     },
++    orcaslicer: {
++      connecting: 'OrcaSlicer を接続しています…',
++      errorTitle: 'OrcaSlicer を接続できません',
++      enterTitle: 'OrcaSlicer を接続',
++      enterCode: 'OrcaSlicer に表示されているコードを入力してください。',
++      expired: 'このサインイン要求は期限切れです。OrcaSlicer からもう一度開始してください。',
++      failed: 'OrcaSlicer の接続に失敗しました。OrcaSlicer からもう一度開始してください。',
++      title: 'OrcaSlicer の接続を許可しますか？',
++      device: 'デバイス: {{name}}',
++      continue: '続行',
++      codeNotFound: 'このコードに一致するサインイン要求はありません。コードを確認するか、OrcaSlicer からやり直してください。',
++      permissions: 'OrcaSlicer はプリンターの表示、ライブラリへのファイルのアップロード、キューへの印刷の追加ができるようになります。専用の API キーが発行され、「設定 > API キー」でいつでも取り消せます。',
++      deny: '拒否',
++      connected: '接続しました。このタブを閉じて OrcaSlicer に戻ってください。',
++      denied: '接続を拒否しました。このタブを閉じてかまいません。',
++    },
+   },
+   cameraTokens: {
+     scope: {
+diff --git a/frontend/src/i18n/locales/ko.ts b/frontend/src/i18n/locales/ko.ts
+index 3d8be640ba8b012a814bfcd264a0bd1f6b2fa721..4ecf1e7c508bfb5309aa8039af3d5116241ff031 100644
+--- a/frontend/src/i18n/locales/ko.ts
++++ b/frontend/src/i18n/locales/ko.ts
+@@ -7966,6 +7966,22 @@ export default {
+       allow: '허용',
+       deny: '취소',
+     },
++    orcaslicer: {
++      connecting: 'OrcaSlicer 연결 중…',
++      errorTitle: 'OrcaSlicer를 연결할 수 없습니다',
++      enterTitle: 'OrcaSlicer 연결',
++      enterCode: 'OrcaSlicer에 표시된 코드를 입력하세요.',
++      expired: '이 로그인 요청이 만료되었습니다. OrcaSlicer에서 다시 시작하세요.',
++      failed: 'OrcaSlicer 연결에 실패했습니다. OrcaSlicer에서 다시 시작하세요.',
++      title: 'OrcaSlicer 연결을 허용할까요?',
++      device: '기기: {{name}}',
++      continue: '계속',
++      codeNotFound: '이 코드와 일치하는 로그인 요청이 없습니다. 코드를 확인하거나 OrcaSlicer에서 다시 시작하세요.',
++      permissions: 'OrcaSlicer가 프린터를 보고, 라이브러리에 파일을 업로드하고, 대기열에 출력을 추가할 수 있게 됩니다. 전용 API 키가 발급되며 설정 > API 키에서 취소할 수 있습니다.',
++      deny: '거부',
++      connected: '연결되었습니다. 이 탭을 닫고 OrcaSlicer로 돌아가세요.',
++      denied: '연결이 거부되었습니다. 이 탭을 닫아도 됩니다.',
++    },
+   },
+   cameraTokens: {
+     scope: {
+diff --git a/frontend/src/i18n/locales/nl.ts b/frontend/src/i18n/locales/nl.ts
+index 3c3c3ed76a3caf383933c11ff7e036989b037142..fce3eda6fc4079a6ba35bcc2e50ddba6ebbf4edd 100644
+--- a/frontend/src/i18n/locales/nl.ts
++++ b/frontend/src/i18n/locales/nl.ts
+@@ -8575,6 +8575,22 @@ export default {
+       allow: 'Toestaan',
+       deny: 'Annuleren',
+     },
++    orcaslicer: {
++      connecting: 'OrcaSlicer koppelen…',
++      errorTitle: 'OrcaSlicer kan niet worden gekoppeld',
++      enterTitle: 'OrcaSlicer verbinden',
++      enterCode: 'Voer de code in die OrcaSlicer toont.',
++      expired: 'Dit aanmeldverzoek is verlopen. Begin opnieuw vanuit OrcaSlicer.',
++      failed: 'Koppelen van OrcaSlicer mislukt. Begin opnieuw vanuit OrcaSlicer.',
++      title: 'OrcaSlicer toestaan te koppelen?',
++      device: 'Apparaat: {{name}}',
++      continue: 'Doorgaan',
++      codeNotFound: 'Er is geen aanmeldverzoek met deze code. Controleer de code of begin opnieuw vanuit OrcaSlicer.',
++      permissions: 'OrcaSlicer kan je printers bekijken, bestanden naar de bibliotheek uploaden en prints aan de wachtrij toevoegen. Het krijgt een eigen API-sleutel, die je kunt intrekken via Instellingen > API-sleutels.',
++      deny: 'Weigeren',
++      connected: 'Gekoppeld. Je kunt dit tabblad sluiten en teruggaan naar OrcaSlicer.',
++      denied: 'Koppeling geweigerd. Je kunt dit tabblad sluiten.',
++    },
+   },
+   cameraTokens: {
+     scope: {
+diff --git a/frontend/src/i18n/locales/pl.ts b/frontend/src/i18n/locales/pl.ts
+index cc8f76935efc01f14d918e1e4930dc8755adefe4..a2159b781fa2b50747fc3d2ec17ba2524cf9bb34 100644
+--- a/frontend/src/i18n/locales/pl.ts
++++ b/frontend/src/i18n/locales/pl.ts
+@@ -8577,6 +8577,22 @@ export default {
+       allow: 'Zezwól',
+       deny: 'Anuluj',
+     },
++    orcaslicer: {
++      connecting: 'Łączenie z OrcaSlicer…',
++      errorTitle: 'Nie można połączyć OrcaSlicer',
++      enterTitle: 'Połącz OrcaSlicer',
++      enterCode: 'Wpisz kod wyświetlany w OrcaSlicer.',
++      expired: 'To żądanie logowania wygasło. Zacznij ponownie w OrcaSlicer.',
++      failed: 'Nie udało się połączyć OrcaSlicer. Zacznij ponownie w OrcaSlicer.',
++      title: 'Zezwolić OrcaSlicer na połączenie?',
++      device: 'Urządzenie: {{name}}',
++      continue: 'Dalej',
++      codeNotFound: 'Żadne żądanie logowania nie pasuje do tego kodu. Sprawdź go lub zacznij ponownie w OrcaSlicer.',
++      permissions: 'OrcaSlicer będzie mógł wyświetlać twoje drukarki, przesyłać pliki do biblioteki i dodawać wydruki do kolejki. Otrzyma własny klucz API, który możesz odwołać w Ustawienia > Klucze API.',
++      deny: 'Odmów',
++      connected: 'Połączono. Możesz zamknąć tę kartę i wrócić do OrcaSlicer.',
++      denied: 'Odmówiono połączenia. Możesz zamknąć tę kartę.',
++    },
+   },
+   cameraTokens: {
+     scope: {
+diff --git a/frontend/src/i18n/locales/pt-BR.ts b/frontend/src/i18n/locales/pt-BR.ts
+index 17552070b315c8ab1176dedf91a9efed01373380..4511c1c6544adb79d7de13694ba042d98789e5dd 100644
+--- a/frontend/src/i18n/locales/pt-BR.ts
++++ b/frontend/src/i18n/locales/pt-BR.ts
+@@ -8509,6 +8509,22 @@ export default {
+       allow: 'Permitir',
+       deny: 'Cancelar',
+     },
++    orcaslicer: {
++      connecting: 'Conectando o OrcaSlicer…',
++      errorTitle: 'Não foi possível conectar o OrcaSlicer',
++      enterTitle: 'Conectar o OrcaSlicer',
++      enterCode: 'Digite o código exibido no OrcaSlicer.',
++      expired: 'Esta solicitação de login expirou. Comece de novo pelo OrcaSlicer.',
++      failed: 'Falha ao conectar o OrcaSlicer. Comece de novo pelo OrcaSlicer.',
++      title: 'Permitir que o OrcaSlicer se conecte?',
++      device: 'Dispositivo: {{name}}',
++      continue: 'Continuar',
++      codeNotFound: 'Nenhuma solicitação de login corresponde a este código. Confira o código ou comece de novo pelo OrcaSlicer.',
++      permissions: 'O OrcaSlicer poderá ver suas impressoras, enviar arquivos para a biblioteca e adicionar impressões à fila. Ele recebe uma chave de API própria, que você pode revogar em Configurações > Chaves de API.',
++      deny: 'Negar',
++      connected: 'Conectado. Você pode fechar esta aba e voltar ao OrcaSlicer.',
++      denied: 'Conexão negada. Você pode fechar esta aba.',
++    },
+   },
+   cameraTokens: {
+     scope: {
+diff --git a/frontend/src/i18n/locales/ru.ts b/frontend/src/i18n/locales/ru.ts
+index eb2689d525bca8677506c6f32b8f318a62f646e7..3c1bcdbc5ed834ef1b8293a9b0c27e0948ceb47c 100644
+--- a/frontend/src/i18n/locales/ru.ts
++++ b/frontend/src/i18n/locales/ru.ts
+@@ -8150,6 +8150,22 @@ export default {
+       allow: 'Разрешить',
+       deny: 'Отмена',
+     },
++    orcaslicer: {
++      connecting: 'Подключение OrcaSlicer…',
++      errorTitle: 'Не удаётся подключить OrcaSlicer',
++      enterTitle: 'Подключить OrcaSlicer',
++      enterCode: 'Введите код, показанный в OrcaSlicer.',
++      expired: 'Срок действия запроса на вход истёк. Начните заново в OrcaSlicer.',
++      failed: 'Не удалось подключить OrcaSlicer. Начните заново в OrcaSlicer.',
++      title: 'Разрешить OrcaSlicer подключиться?',
++      device: 'Устройство: {{name}}',
++      continue: 'Продолжить',
++      codeNotFound: 'Нет запроса на вход с этим кодом. Проверьте код или начните заново в OrcaSlicer.',
++      permissions: 'OrcaSlicer сможет просматривать ваши принтеры, загружать файлы в библиотеку и добавлять печати в очередь. Он получит собственный API-ключ, который можно отозвать в разделе «Настройки > API-ключи».',
++      deny: 'Отклонить',
++      connected: 'Подключено. Закройте эту вкладку и вернитесь в OrcaSlicer.',
++      denied: 'Подключение отклонено. Эту вкладку можно закрыть.',
++    },
+   },
+   cameraTokens: {
+     scope: {
+diff --git a/frontend/src/i18n/locales/sv.ts b/frontend/src/i18n/locales/sv.ts
+index 457f037de672379c26b31fcf51c6c6e63f14be7e..344a6a347820680c3cb747a3b8b2d80aef3739df 100644
+--- a/frontend/src/i18n/locales/sv.ts
++++ b/frontend/src/i18n/locales/sv.ts
+@@ -8606,6 +8606,22 @@ errors: {
+       allow: 'Tillåt',
+       deny: 'Avbryt',
+     },
++    orcaslicer: {
++      connecting: 'Ansluter OrcaSlicer…',
++      errorTitle: 'Det går inte att ansluta OrcaSlicer',
++      enterTitle: 'Anslut OrcaSlicer',
++      enterCode: 'Ange koden som visas i OrcaSlicer.',
++      expired: 'Den här inloggningsbegäran har gått ut. Börja om från OrcaSlicer.',
++      failed: 'Det gick inte att ansluta OrcaSlicer. Börja om från OrcaSlicer.',
++      title: 'Tillåt OrcaSlicer att ansluta?',
++      device: 'Enhet: {{name}}',
++      continue: 'Fortsätt',
++      codeNotFound: 'Ingen inloggningsbegäran matchar koden. Kontrollera den eller börja om från OrcaSlicer.',
++      permissions: 'OrcaSlicer kommer att kunna se dina skrivare, ladda upp filer till biblioteket och lägga till utskrifter i kön. Den får en egen API-nyckel som du kan återkalla under Inställningar > API-nycklar.',
++      deny: 'Neka',
++      connected: 'Ansluten. Du kan stänga fliken och gå tillbaka till OrcaSlicer.',
++      denied: 'Anslutningen nekades. Du kan stänga fliken.',
++    },
+   },
+   cameraTokens: {
+     scope: {
+diff --git a/frontend/src/i18n/locales/tr.ts b/frontend/src/i18n/locales/tr.ts
+index 65a6a1cdfe3ad198ddd2c6c41f6e3030343e6522..9a0bdeb42eb1c5f3ee6c0f21d8415893749513fa 100644
+--- a/frontend/src/i18n/locales/tr.ts
++++ b/frontend/src/i18n/locales/tr.ts
+@@ -8463,6 +8463,22 @@ export default {
+       allow: 'İzin ver',
+       deny: 'İptal',
+     },
++    orcaslicer: {
++      connecting: 'OrcaSlicer bağlanıyor…',
++      errorTitle: 'OrcaSlicer bağlanamıyor',
++      enterTitle: 'OrcaSlicer\'ı bağla',
++      enterCode: 'OrcaSlicer\'da gösterilen kodu girin.',
++      expired: 'Bu oturum açma isteğinin süresi doldu. OrcaSlicer\'dan yeniden başlatın.',
++      failed: 'OrcaSlicer bağlanamadı. OrcaSlicer\'dan yeniden başlatın.',
++      title: 'OrcaSlicer\'ın bağlanmasına izin verilsin mi?',
++      device: 'Cihaz: {{name}}',
++      continue: 'Devam',
++      codeNotFound: 'Bu kodla eşleşen bir oturum açma isteği yok. Kodu kontrol edin veya OrcaSlicer\'dan yeniden başlatın.',
++      permissions: 'OrcaSlicer yazıcılarınızı görüntüleyebilecek, kitaplığa dosya yükleyebilecek ve kuyruğa baskı ekleyebilecek. Kendine ait bir API anahtarı alır; bu anahtarı Ayarlar > API Anahtarları bölümünden iptal edebilirsiniz.',
++      deny: 'Reddet',
++      connected: 'Bağlandı. Bu sekmeyi kapatıp OrcaSlicer\'a dönebilirsiniz.',
++      denied: 'Bağlantı reddedildi. Bu sekmeyi kapatabilirsiniz.',
++    },
+   },
+   cameraTokens: {
+     scope: {
+diff --git a/frontend/src/i18n/locales/uk.ts b/frontend/src/i18n/locales/uk.ts
+index ae6abadf7393358f2ab9e703da964e933b94e747..55603ab7fcb04a543ae5764c932189d929ced9b2 100644
+--- a/frontend/src/i18n/locales/uk.ts
++++ b/frontend/src/i18n/locales/uk.ts
+@@ -8565,6 +8565,22 @@ export default {
+       allow: 'Дозволити',
+       deny: 'Скасувати',
+     },
++    orcaslicer: {
++      connecting: 'Підключення OrcaSlicer…',
++      errorTitle: 'Не вдається підключити OrcaSlicer',
++      enterTitle: 'Підключити OrcaSlicer',
++      enterCode: 'Введіть код, показаний в OrcaSlicer.',
++      expired: 'Термін дії запиту на вхід минув. Почніть знову в OrcaSlicer.',
++      failed: 'Не вдалося підключити OrcaSlicer. Почніть знову в OrcaSlicer.',
++      title: 'Дозволити OrcaSlicer підключитися?',
++      device: 'Пристрій: {{name}}',
++      continue: 'Продовжити',
++      codeNotFound: 'Немає запиту на вхід із цим кодом. Перевірте код або почніть знову в OrcaSlicer.',
++      permissions: 'OrcaSlicer зможе переглядати ваші принтери, завантажувати файли до бібліотеки й додавати друк до черги. Він отримає власний API-ключ, який можна відкликати в розділі «Налаштування > API-ключі».',
++      deny: 'Відхилити',
++      connected: 'Підключено. Закрийте цю вкладку й поверніться до OrcaSlicer.',
++      denied: 'Підключення відхилено. Цю вкладку можна закрити.',
++    },
+   },
+   cameraTokens: {
+     scope: {
+diff --git a/frontend/src/i18n/locales/zh-CN.ts b/frontend/src/i18n/locales/zh-CN.ts
+index ca1e000635b3c2f8ea425147c6e1e63d5a3f6056..eebcd70c876000496203d4c3e82ba6cb91487951 100644
+--- a/frontend/src/i18n/locales/zh-CN.ts
++++ b/frontend/src/i18n/locales/zh-CN.ts
+@@ -8507,6 +8507,22 @@ export default {
+       allow: '允许',
+       deny: '取消',
+     },
++    orcaslicer: {
++      connecting: '正在连接 OrcaSlicer…',
++      errorTitle: '无法连接 OrcaSlicer',
++      enterTitle: '连接 OrcaSlicer',
++      enterCode: '请输入 OrcaSlicer 中显示的代码。',
++      expired: '此登录请求已过期。请从 OrcaSlicer 重新开始。',
++      failed: '连接 OrcaSlicer 失败。请从 OrcaSlicer 重新开始。',
++      title: '允许 OrcaSlicer 连接吗？',
++      device: '设备：{{name}}',
++      continue: '继续',
++      codeNotFound: '没有与此代码匹配的登录请求。请检查代码，或从 OrcaSlicer 重新开始。',
++      permissions: 'OrcaSlicer 将能够查看你的打印机、向文件库上传文件，并将打印添加到队列。它会获得专用的 API 密钥，你可以在“设置 > API 密钥”中撤销。',
++      deny: '拒绝',
++      connected: '已连接。你可以关闭此标签页并返回 OrcaSlicer。',
++      denied: '已拒绝连接。你可以关闭此标签页。',
++    },
+   },
+   cameraTokens: {
+     scope: {
+diff --git a/frontend/src/i18n/locales/zh-TW.ts b/frontend/src/i18n/locales/zh-TW.ts
+index 664406286e6696136ab53c2d8f06c847a32a8b52..a27cb70d8002650d175cbed90843f91c53130ac0 100644
+--- a/frontend/src/i18n/locales/zh-TW.ts
++++ b/frontend/src/i18n/locales/zh-TW.ts
+@@ -8507,6 +8507,22 @@ export default {
+       allow: '允許',
+       deny: '取消',
+     },
++    orcaslicer: {
++      connecting: '正在連結 OrcaSlicer…',
++      errorTitle: '無法連結 OrcaSlicer',
++      enterTitle: '連接 OrcaSlicer',
++      enterCode: '請輸入 OrcaSlicer 中顯示的代碼。',
++      expired: '此登入要求已過期。請從 OrcaSlicer 重新開始。',
++      failed: '連結 OrcaSlicer 失敗。請從 OrcaSlicer 重新開始。',
++      title: '允許 OrcaSlicer 連結嗎？',
++      device: '裝置：{{name}}',
++      continue: '繼續',
++      codeNotFound: '沒有與此代碼相符的登入要求。請檢查代碼，或從 OrcaSlicer 重新開始。',
++      permissions: 'OrcaSlicer 將能檢視你的印表機、將檔案上傳到檔案庫，並將列印加入佇列。它會取得專用的 API 金鑰，你可以在「設定 > API 金鑰」中撤銷。',
++      deny: '拒絕',
++      connected: '已連結。你可以關閉此分頁並返回 OrcaSlicer。',
++      denied: '已拒絕連結。你可以關閉此分頁。',
++    },
+   },
+   cameraTokens: {
+     scope: {
+diff --git a/frontend/src/pages/ConnectOrcaSlicerPage.tsx b/frontend/src/pages/ConnectOrcaSlicerPage.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae5f56e7dcf131fb6ba58697fa07f471294b9201
+--- /dev/null
++++ b/frontend/src/pages/ConnectOrcaSlicerPage.tsx
+@@ -0,0 +1,181 @@
++/**
++ * Approves a sign-in started by the Bambuddy plugin in OrcaSlicer.
++ *
++ * The plugin opens this page in the user's browser and shows a code in
++ * OrcaSlicer. The user types that code here, then approves or denies, while
++ * the plugin polls the backend for the outcome.
++ */
++import { useState, type FormEvent } from 'react';
++import { useTranslation } from 'react-i18next';
++import { AlertTriangle, CheckCircle, Link2, Loader2, XCircle } from 'lucide-react';
++import { api, ApiError, type OrcaSlicerDevice } from '../api/client';
++import { useAuth } from '../contexts/AuthContext';
++
++const HTTP_NOT_FOUND = 404;
++const USER_CODE_INPUT_MAX_LENGTH = 9;
++const USER_CODE_PLACEHOLDER = 'XXXX-XXXX';
++
++type Phase =
++  | { kind: 'enter'; error?: string }
++  | { kind: 'loading' }
++  | { kind: 'consent'; device: OrcaSlicerDevice }
++  | { kind: 'connected' }
++  | { kind: 'denied' }
++  | { kind: 'error'; message: string };
++
++export function ConnectOrcaSlicerPage() {
++  const { t } = useTranslation();
++  const { user } = useAuth();
++  const [typedCode, setTypedCode] = useState('');
++  const [phase, setPhase] = useState<Phase>({ kind: 'enter' });
++
++  const errorMessage = (err: unknown) => {
++    if (err instanceof ApiError && err.status === HTTP_NOT_FOUND) return t('connectedApps.orcaslicer.expired');
++    return err instanceof Error ? err.message : t('connectedApps.orcaslicer.failed');
++  };
++
++  const lookUp = async (event: FormEvent) => {
++    event.preventDefault();
++    const code = typedCode.trim();
++    if (!code) return;
++    setPhase({ kind: 'loading' });
++    try {
++      setPhase({ kind: 'consent', device: await api.getOrcaSlicerDevice(code) });
++    } catch (err) {
++      const notFound = err instanceof ApiError && err.status === HTTP_NOT_FOUND;
++      setPhase({ kind: 'enter', error: notFound ? t('connectedApps.orcaslicer.codeNotFound') : errorMessage(err) });
++    }
++  };
++
++  const decide = async (userCode: string, approve: boolean) => {
++    setPhase({ kind: 'loading' });
++    try {
++      if (approve) {
++        await api.approveOrcaSlicerDevice(userCode);
++        setPhase({ kind: 'connected' });
++      } else {
++        await api.denyOrcaSlicerDevice(userCode);
++        setPhase({ kind: 'denied' });
++      }
++    } catch (err) {
++      setPhase({ kind: 'error', message: errorMessage(err) });
++    }
++  };
++
++  return (
++    <div className="min-h-screen flex items-center justify-center bg-bambu-dark p-4">
++      <div className="max-w-md w-full space-y-6 p-8 bg-gradient-to-br from-bambu-card to-bambu-dark-secondary rounded-xl border border-bambu-dark-tertiary shadow-lg">
++        {phase.kind === 'enter' && (
++          <form className="space-y-4" onSubmit={(event) => void lookUp(event)}>
++            <div className="text-center space-y-3">
++              <div className="w-14 h-14 mx-auto rounded-full bg-bambu-green/20 flex items-center justify-center">
++                <Link2 className="w-7 h-7 text-bambu-green" />
++              </div>
++              <h1 className="text-xl font-semibold text-white text-balance">
++                {t('connectedApps.orcaslicer.enterTitle')}
++              </h1>
++              <p className="text-sm text-bambu-gray">
++                {t('connectedApps.authorize.signedInAs', { username: user?.username ?? '' })}
++              </p>
++            </div>
++            <label className="block space-y-2">
++              <span className="block text-sm text-bambu-gray">{t('connectedApps.orcaslicer.enterCode')}</span>
++              <input
++                type="text"
++                value={typedCode}
++                onChange={(event) => setTypedCode(event.target.value.toUpperCase())}
++                maxLength={USER_CODE_INPUT_MAX_LENGTH}
++                autoComplete="off"
++                autoCapitalize="characters"
++                spellCheck={false}
++                autoFocus
++                placeholder={USER_CODE_PLACEHOLDER}
++                className="w-full px-4 py-2 font-mono text-2xl text-center tracking-widest bg-bambu-dark border border-bambu-dark-tertiary rounded-md text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-bambu-green"
++              />
++            </label>
++            {phase.error && (
++              <p className="text-sm text-yellow-600 dark:text-yellow-400" role="alert">
++                {phase.error}
++              </p>
++            )}
++            <button
++              type="submit"
++              disabled={!typedCode.trim()}
++              className="w-full px-4 py-2 bg-bambu-green text-white rounded-md hover:bg-bambu-green/90 disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
++            >
++              {t('connectedApps.orcaslicer.continue')}
++            </button>
++          </form>
++        )}
++
++        {phase.kind === 'loading' && (
++          <div className="flex flex-col items-center gap-3 text-bambu-gray" role="status">
++            <Loader2 className="w-8 h-8 animate-spin text-bambu-green" />
++            <p>{t('connectedApps.orcaslicer.connecting')}</p>
++          </div>
++        )}
++
++        {phase.kind === 'error' && (
++          <div className="text-center space-y-3">
++            <AlertTriangle className="w-10 h-10 mx-auto text-yellow-600 dark:text-yellow-400" />
++            <h1 className="text-xl font-semibold text-white">{t('connectedApps.orcaslicer.errorTitle')}</h1>
++            <p className="text-sm text-bambu-gray">{phase.message}</p>
++          </div>
++        )}
++
++        {phase.kind === 'connected' && (
++          <div className="text-center space-y-3" role="status">
++            <CheckCircle className="w-10 h-10 mx-auto text-bambu-green" />
++            <p className="text-white">{t('connectedApps.orcaslicer.connected')}</p>
++          </div>
++        )}
++
++        {phase.kind === 'denied' && (
++          <div className="text-center space-y-3" role="status">
++            <XCircle className="w-10 h-10 mx-auto text-bambu-gray" />
++            <p className="text-white">{t('connectedApps.orcaslicer.denied')}</p>
++          </div>
++        )}
++
++        {phase.kind === 'consent' && (
++          <>
++            <div className="text-center space-y-3">
++              <div className="w-14 h-14 mx-auto rounded-full bg-bambu-green/20 flex items-center justify-center">
++                <Link2 className="w-7 h-7 text-bambu-green" />
++              </div>
++              <h1 className="text-xl font-semibold text-white text-balance">
++                {t('connectedApps.orcaslicer.title')}
++              </h1>
++              <p className="text-sm text-bambu-gray">
++                {t('connectedApps.authorize.signedInAs', { username: user?.username ?? '' })}
++              </p>
++              <p className="text-sm text-bambu-gray">
++                {t('connectedApps.orcaslicer.device', { name: phase.device.device_name })}
++              </p>
++            </div>
++            <p className="text-center font-mono text-3xl font-semibold tracking-widest text-white">
++              {phase.device.user_code}
++            </p>
++            <p className="text-sm text-bambu-gray">{t('connectedApps.orcaslicer.permissions')}</p>
++            <div className="flex gap-3">
++              <button
++                type="button"
++                onClick={() => void decide(phase.device.user_code, false)}
++                className="flex-1 px-4 py-2 bg-bambu-dark-tertiary text-white rounded-md hover:bg-bambu-dark-tertiary/80 focus:outline-none focus-visible:ring-2 focus-visible:ring-bambu-green"
++              >
++                {t('connectedApps.orcaslicer.deny')}
++              </button>
++              <button
++                type="button"
++                onClick={() => void decide(phase.device.user_code, true)}
++                className="flex-1 px-4 py-2 bg-bambu-green text-white rounded-md hover:bg-bambu-green/90 focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
++              >
++                {t('connectedApps.authorize.allow')}
++              </button>
++            </div>
++          </>
++        )}
++      </div>
++    </div>
++  );
++}

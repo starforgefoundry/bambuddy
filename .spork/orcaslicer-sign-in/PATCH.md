@@ -1,0 +1,1 @@
+Let staff sign in to the OrcaSlicer plugin through the browser with a device code, not with a copied API key. Approval needs the api_keys:create permission and a typed code, and the code must be newer than the session of the user.

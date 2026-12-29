@@ -1,0 +1,4 @@
+upstream: maziggy/bambuddy
+follow: releases
+release:
+  workflow: release.yml

@@ -1,0 +1,5 @@
+tag: v.1.3.2
+commit: b7d894b57c0a373f66dc0de49680865b02b3aae5
+patches:
+- printer-cards
+- orcaslicer-sign-in
